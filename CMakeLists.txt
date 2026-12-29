@@ -72,6 +72,12 @@ target_compile_options(minimum PRIVATE
     "$<$<AND:$<BOOL:${WITH_ASAN}>,$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:SHELL:--compiler-options -fsanitize=address>"
 )
 
+if(GPU)
+  set_source_files_properties(benchmarks/event_driven.cpp PROPERTIES LANGUAGE CUDA)
+  add_executable(event_driven benchmarks/event_driven.cpp)
+  target_link_libraries(event_driven PRIVATE lala_fixpoint)
+endif()
+
 if(LALA_FIXPOINT_BUILD_TESTS)
 
 # Google Test dependency

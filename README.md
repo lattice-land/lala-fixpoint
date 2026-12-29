@@ -56,6 +56,7 @@ A dynamic schedule also has `s.refine()`, which the engine calls between two ite
 | `AllOf{n}` | $f_0, \ldots, f_{n-1}$ |
 | `ActiveSetCPU<Alloc>` | the active functions, sequential |
 | `ActiveSetGPU<Alloc, TPB>` | the active functions, shared by a block of `TPB` threads |
+| `WorklistGPU<Graph, Alloc>` | the functions depending on what changed, shared by a block (see below) |
 | `static_view(s)` | `s`, but the engine never refines it |
 
 An active set starts with all the functions active.
@@ -71,12 +72,58 @@ A function retires itself with `active.deactivate(i)` when it can no longer chan
 `ActiveSetGPU` compacts in place with one barrier per chunk of `TPB` functions.
 It needs a scratchpad of at least `scratchpad_size()` integers, preferably in shared memory, which can be shared with other algorithms when `refine()` is not running.
 
+## Event-driven Fixpoint
+
+`event_driven_fixpoint` executes again only the functions depending on something that changed (AC3), whereas `AllOf` executes all of them in every iteration (AC1).
+`DependencyGraph` maps each event (usually a variable) to the functions depending on it, and `WorklistGPU` is the schedule.
+
+For the constraints `x = y <op> z`, the graph is built on the host:
+
+```cpp
+using Graph = DependencyGraph<Granularity::PER_WARP, battery::managed_allocator>;
+auto graph = battery::make_unique<Graph, battery::managed_allocator>(
+  Graph(num_constraints, num_vars, [&](int i, auto visit) {
+    visit(c[i].x); visit(c[i].y); visit(c[i].z);
+  }));
+```
+
+In the kernel:
+
+```cpp
+using Worklist = WorklistGPU<Graph, battery::global_allocator>;
+battery::unique_ptr<Worklist, battery::global_allocator> worklist_ptr;
+Worklist& worklist = battery::make_unique_block(worklist_ptr, *graph);
+
+event_driven_fixpoint(worklist, [&](int i) {
+  int changed = deduce(i);  // the bits 0, 1 and 2 are set if `x`, `y` and `z` changed
+  if(changed & 1) { worklist.touch(c[i].x); }
+  if(changed & 2) { worklist.touch(c[i].y); }
+  if(changed & 4) { worklist.touch(c[i].z); }
+  return changed != 0;
+}, must_stop);
+```
+
+| Granularity | Scheduling unit | In comparison |
+| ------------- | ------------- | ------------- |
+| `PER_THREAD` | 1 function per thread | executes the fewest functions |
+| `PER_WARP` | 32 consecutive functions per warp | more regular memory accesses, fewer atomic operations |
+
+| Operation | Programming notation |
+| ------------- | ------------- |
+| Signal that `v` changed | `worklist.touch(v)` |
+| Schedule the functions depending on the touched events | `worklist.refine()` (called by the engine) |
+| Schedule all the functions | `worklist.reset()` |
+| Schedule nothing | `worklist.clear()` |
+
+Between two fixpoints, call `reset()`.
+If only a few variables changed since the last fixpoint was reached, call instead `clear()`, `touch(v)` for each of them, and `refine()`.
+
 ## Groups and Synchronization
 
 A group provides `rank()`, `size()`, `any_sync(p)` (a barrier returning the logical or of `p`) and `sync()` (a plain barrier).
 The groups `Sequential`, `ThisWarp`, `ThisBlock`, `WarpsOfBlock` and `GridGroup` are defined in `battery/group.hpp` of [cuda-battery](https://github.com/lattice-land/cuda-battery/).
 
-Collective methods (e.g., `refine()` and `reset()`) synchronize neither on entry nor on exit:
+Collective methods (e.g., `refine()`, `reset()` and `clear()`) synchronize neither on entry nor on exit:
 
 * Add a barrier before reading their results.
 * Before calling a method, make sure all the threads have exited the other methods of the same object.
