@@ -87,6 +87,20 @@ using WarpAsynchronousFixpointGPU = FixpointEngine<battery::ThisWarp>;
  * Unlike the other engines, it holds data (see `battery::GridGroup`): allocate it in global memory (e.g., with `battery::make_unique_grid`), and share it among the blocks. */
 using GridAsynchronousFixpointGPU = FixpointEngine<battery::GridGroup>;
 
+/** Fixpoint of the functions `f(0), ..., f(n-1)` with an event-driven schedule, where `n` is `worklist.num_functions()`.
+ * `f(i)` must call `worklist.touch(v)` for each event `v` it triggers, and return `true` if and only if it triggered one.
+ * It must be called by all the threads of the block.
+ * \return The number of iterations. */
+template <class Worklist, class F, class Stop = never_stop>
+__device__ int event_driven_fixpoint(Worklist& worklist, const F& f, const Stop& must_stop = Stop{}) {
+  constexpr bool per_thread = Worklist::graph_type::granularity == Granularity::PER_THREAD;
+  using Group = std::conditional_t<per_thread, battery::ThisBlock, battery::WarpsOfBlock>;
+  return FixpointEngine<Group>{}.fixpoint(worklist, [&](int t) {
+    int i = per_thread ? t : 32 * t + battery::ThisWarp{}.rank();
+    return i < worklist.num_functions() && f(i); // The last tile might be incomplete.
+  }, must_stop);
+}
+
 #endif // __CUDACC__
 
 } // namespace lala

@@ -184,3 +184,45 @@ TEST(ActiveSetCPU, ResetWithPendingDeactivation) {
   EXPECT_EQ(active.size(), n);
   EXPECT_TRUE(active.is_active(2));
 }
+
+/** The tiles depending on the event `v`. */
+template <class Graph>
+std::vector<int> tiles_of(const Graph& graph, int v) {
+  std::vector<int> tiles;
+  for(int j = graph.begin(v); j < graph.end(v); ++j) {
+    tiles.push_back(graph.tile(j));
+  }
+  return tiles;
+}
+
+TEST(DependencyGraph, PerThread) {
+  // x0 = x1 + x2, x1 = x2 * x3, x0 = x3 + x3.
+  int vars[3][3] = {{0, 1, 2}, {1, 2, 3}, {0, 3, 3}};
+  DependencyGraph<Granularity::PER_THREAD> graph(3, 4, [&](int i, auto visit) {
+    for(int v : vars[i]) { visit(v); }
+  });
+  EXPECT_EQ(graph.num_functions(), 3);
+  EXPECT_EQ(graph.num_events(), 4);
+  EXPECT_EQ(graph.num_tiles(), 3);
+  EXPECT_EQ(tiles_of(graph, 0), (std::vector<int>{0, 2}));
+  EXPECT_EQ(tiles_of(graph, 1), (std::vector<int>{0, 1}));
+  EXPECT_EQ(tiles_of(graph, 2), (std::vector<int>{0, 1}));
+  EXPECT_EQ(tiles_of(graph, 3), (std::vector<int>{1, 2})); // The function 2 is listed once although it reads `x3` twice.
+}
+
+TEST(DependencyGraph, PerWarp) {
+  // The function `i` depends on the event `i / 40`, and no function depends on the event 3.
+  DependencyGraph<Granularity::PER_WARP> graph(100, 4, [](int i, auto visit) { visit(i / 40); });
+  EXPECT_EQ(graph.num_functions(), 100);
+  EXPECT_EQ(graph.num_tiles(), 4); // The last tile is incomplete.
+  EXPECT_EQ(tiles_of(graph, 0), (std::vector<int>{0, 1}));
+  EXPECT_EQ(tiles_of(graph, 1), (std::vector<int>{1, 2}));
+  EXPECT_EQ(tiles_of(graph, 2), (std::vector<int>{2, 3}));
+  EXPECT_TRUE(tiles_of(graph, 3).empty());
+}
+
+TEST(DependencyGraph, Empty) {
+  DependencyGraph<Granularity::PER_WARP> graph(0, 0, [](int, auto) {});
+  EXPECT_EQ(graph.num_tiles(), 0);
+  EXPECT_EQ(graph.num_events(), 0);
+}
