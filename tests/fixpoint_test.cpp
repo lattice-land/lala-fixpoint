@@ -185,19 +185,19 @@ TEST(ActiveSetCPU, ResetWithPendingDeactivation) {
   EXPECT_TRUE(active.is_active(2));
 }
 
-static_assert(RetirableSchedule<AllOf>);
-static_assert(RetirableSchedule<ActiveSetCPU<>>);
-static_assert(RetirableSchedule<StaticView<ActiveSetCPU<>>>);
+static_assert(FilteredSchedule<AllOf>);
+static_assert(FilteredSchedule<ActiveSetCPU<>>);
+static_assert(FilteredSchedule<StaticView<ActiveSetCPU<>>>);
 static_assert(AllOf{3}.is_active(2));
 
-/** A schedule from which no function can be retired. */
+/** A schedule without filter. */
 struct EvenFunctions {
   int n;
   int size() const { return n / 2; }
   int operator[](int k) const { return 2 * k; }
 };
 static_assert(Schedule<StaticView<EvenFunctions>>);
-static_assert(!RetirableSchedule<StaticView<EvenFunctions>>);
+static_assert(!FilteredSchedule<StaticView<EvenFunctions>>);
 
 TEST(StaticView, IsActive) {
   const int n = 6;

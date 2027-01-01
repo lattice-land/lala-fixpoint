@@ -27,9 +27,9 @@ concept Schedule = requires(const S& s, int k) {
 template <class S>
 concept DynamicSchedule = Schedule<S> && requires(S& s) { s.refine(); };
 
-/** A schedule from which functions can be retired: `s.is_active(i)` is `false` if the function `i` must not be executed anymore, even if it is still in the schedule. */
+/** A schedule with a filter: `s.is_active(i)` is `false` if the function `i` must not be executed anymore, even if it is still in the schedule. */
 template <class S>
-concept RetirableSchedule = Schedule<S> && requires(const S& s, int i) {
+concept FilteredSchedule = Schedule<S> && requires(const S& s, int i) {
   { s.is_active(i) } -> std::convertible_to<bool>;
 };
 
@@ -63,7 +63,7 @@ public:
   CUDA INLINE int operator[](int k) const { return s[k]; }
 
   /** Up to date even if `s` was not refined since the last `s.deactivate(i)`. */
-  CUDA INLINE bool is_active(int i) const requires RetirableSchedule<S> { return s.is_active(i); }
+  CUDA INLINE bool is_active(int i) const requires FilteredSchedule<S> { return s.is_active(i); }
 };
 
 template <class S>
@@ -387,6 +387,9 @@ public:
 #ifdef __CUDACC__
 
 /** An event-driven dynamic schedule: a function is executed again only if an event it depends on occurred.
+ * It is sparse: the functions to schedule are appended to a list with atomic operations, hence the cost of `refine()` only depends on the events touched.
+ * If many functions are scheduled in each iteration, `DenseWorklistGPU` is usually faster.
+ *
  * Use it with block-wide fixpoint engines (`BlockAsynchronousFixpointGPU` and `FixpointEngine<battery::WarpsOfBlock>`).
  * A function must call `touch(v)` for each event `v` it triggers, and return `true` if and only if it triggered one.
  *
@@ -411,7 +414,7 @@ public:
  * \tparam Base The schedule from which the functions are drawn: all of them by default.
  * With a static view of an active set, the functions retired are not scheduled anymore:
  * \code
- * using Worklist = WorklistGPU<Graph, Allocator, StaticView<ActiveSet>>;
+ * using Worklist = SparseWorklistGPU<Graph, Allocator, StaticView<ActiveSet>>;
  * Worklist& worklist = bt::make_unique_block(worklist_ptr, graph, static_view(active));
  * BlockAsynchronousFixpointGPU{}.fixpoint(worklist, [&](int i) {
  *   int v = deduce(i);
@@ -428,8 +431,8 @@ public:
  * With `battery::WarpsOfBlock`, the active set is over the chunks as well: retire a chunk when its 32 functions can be retired.
  */
 template <class Graph, class Allocator, class Base = AllOf>
-  requires RetirableSchedule<Base>
-class WorklistGPU {
+  requires FilteredSchedule<Base>
+class SparseWorklistGPU {
 public:
   using graph_type = Graph;
   using allocator_type = Allocator;
@@ -476,7 +479,7 @@ private:
 
 public:
   /** Executed by a single thread. The graph is not copied, but `base` is. The schedule contains all the functions of `base`. */
-  __device__ WorklistGPU(const graph_type& graph, const base_type& base, const allocator_type& alloc = allocator_type())
+  __device__ SparseWorklistGPU(const graph_type& graph, const base_type& base, const allocator_type& alloc = allocator_type())
    : graph(graph), base(base)
    , frontier(graph.num_functions(), alloc), count(0), all(true)
    , touched(graph.num_events(), alloc), num_touched(0), next_count(0)
@@ -484,9 +487,9 @@ public:
   {}
 
   /** Same as above with all the functions of the graph. */
-  __device__ WorklistGPU(const graph_type& graph, const allocator_type& alloc = allocator_type())
+  __device__ SparseWorklistGPU(const graph_type& graph, const allocator_type& alloc = allocator_type())
     requires std::same_as<base_type, AllOf>
-   : WorklistGPU(graph, AllOf{graph.num_functions()}, alloc)
+   : SparseWorklistGPU(graph, AllOf{graph.num_functions()}, alloc)
   {}
 
   /** The number of functions in the schedule. */
@@ -537,6 +540,193 @@ public:
       all = false;
       count = 0;
       next_epoch();
+    }
+  }
+};
+
+/** Same as `SparseWorklistGPU`, but dense: the events touched and the functions to schedule are marked by flags, and `refine()` lists the functions marked with a prefix sum, without atomic operations.
+ * `refine()` reads the flags of all the events and functions of the graph, whereas the cost of `SparseWorklistGPU::refine()` only depends on the events touched.
+ * Hence, this class is meant for fixpoints scheduling many functions per iteration, and `SparseWorklistGPU` for those scheduling very few of them.
+ * The functions in the schedule are sorted.
+ *
+ * \tparam TPB The number of threads per block, it must be equal to `blockDim.x` and a multiple of 32.
+ * \tparam Base The schedule from which the functions are drawn, see `SparseWorklistGPU`.
+ *
+ * The object is shared by the threads of a block, and should be in shared memory.
+ * It uses `num_functions` integers, and about `num_functions + num_events` bytes obtained from `Allocator`.
+ *
+ * The flags are written concurrently without atomics, but only with the same value (1).
+ * They are read and erased by a single thread, and a barrier always separates these two phases.
+ */
+template <class Graph, class Allocator, int TPB, class Base = AllOf>
+  requires FilteredSchedule<Base>
+class DenseWorklistGPU {
+  static_assert(TPB % 32 == 0, "The number of threads per block must be a multiple of 32.");
+
+public:
+  using graph_type = Graph;
+  using allocator_type = Allocator;
+  using base_type = Base;
+
+private:
+  /** Eight flags, of one byte each and equal to 0 or 1. */
+  using word_type = unsigned long long;
+  using flags_type = battery::vector<word_type, allocator_type>;
+
+  /** The warps read the flags of the functions by rows of 32 words, one per lane. */
+  static constexpr int row_size = 32 * sizeof(word_type);
+
+  const graph_type& graph;
+  base_type base;
+
+  /** The schedule is `frontier[0..count)`, or `base` if `all` is `true`.
+   * It is only read during an iteration, and only written during `refine()`. */
+  battery::vector<int, allocator_type> frontier;
+  int count;
+  bool all;
+
+  /** The flag `v` is set if the event `v` was touched since the last `refine()`. */
+  flags_type touched;
+
+  /** The flag `scheduled_index(i)` is set if the function `i` is in the next frontier.
+   * All the flags are equal to 0 outside of `refine()`. */
+  flags_type scheduled;
+
+  /** The number of functions scheduled by each warp, see `refine()`. */
+  int warp_totals[TPB / 32];
+
+  __device__ INLINE static void set_flag(flags_type& flags, int i) {
+    reinterpret_cast<unsigned char*>(flags.data())[i] = 1;
+  }
+
+  /** In a row, the function `32 * j + lane` is the byte `j` of the word `lane`.
+   * Hence, the lanes reading the byte `j` of their word read 32 consecutive functions. */
+  CUDA INLINE static constexpr int scheduled_index(int i) {
+    int k = i % row_size;
+    return (i - k) + (k % 32) * static_cast<int>(sizeof(word_type)) + k / 32;
+  }
+
+  /** Forget the events touched, with all the threads of the block. */
+  __device__ INLINE void erase_touched() {
+    for(size_t w = threadIdx.x; w < touched.size(); w += blockDim.x) {
+      touched[w] = 0;
+    }
+  }
+
+public:
+  /** Executed by a single thread. The graph is not copied, but `base` is. The schedule contains all the functions of `base`. */
+  __device__ DenseWorklistGPU(const graph_type& graph, const base_type& base, const allocator_type& alloc = allocator_type())
+   : graph(graph), base(base)
+   , frontier(graph.num_functions(), alloc), count(0), all(true)
+   , touched((graph.num_events() + sizeof(word_type) - 1) / sizeof(word_type), word_type{0}, alloc)
+   , scheduled(static_cast<size_t>((graph.num_functions() + row_size - 1) / row_size) * 32, word_type{0}, alloc)
+  {}
+
+  /** Same as above with all the functions of the graph. */
+  __device__ DenseWorklistGPU(const graph_type& graph, const allocator_type& alloc = allocator_type())
+    requires std::same_as<base_type, AllOf>
+   : DenseWorklistGPU(graph, AllOf{graph.num_functions()}, alloc)
+  {}
+
+  /** The number of functions in the schedule. */
+  CUDA int size() const { return all ? base.size() : count; }
+
+  /** The `k`-th function of the schedule. */
+  CUDA int operator[](int k) const { return all ? base[k] : frontier[k]; }
+
+  /** Signal that the event `v` occurred. Several threads can call it concurrently. */
+  __device__ void touch(int v) {
+    set_flag(touched, v);
+  }
+
+  /** Schedule the active functions depending on the events touched since the last `refine()`.
+   *
+   * The functions marked are listed as in `ActiveSetGPU::refine()`: the position of a function is the number of functions marked in the previous warps, plus those in the previous lanes of its warp (computed with a ballot).
+   * However, each warp lists its own segment of the flags, instead of sharing each chunk with the other warps.
+   * This is possible because the flags are not overwritten by the list, contrary to `ActiveSetGPU` which compacts in place.
+   * Hence, the warps only synchronize once, to know how many functions are marked in the previous segments, instead of once per chunk.
+   */
+  __device__ void refine() {
+    assert(TPB == blockDim.x);
+    battery::ThisWarp lanes;
+    int warp = battery::WarpsOfBlock{}.rank();
+    int lane = lanes.rank();
+
+    // I. Mark the functions depending on the events touched.
+    for(size_t w = threadIdx.x; w < touched.size(); w += TPB) {
+      word_type flags = touched[w];
+      if(flags != 0) {
+        touched[w] = 0;
+        for(; flags != 0; flags &= flags - 1) {
+          int v = static_cast<int>(w * sizeof(word_type)) + battery::countr_zero(flags) / 8;
+          int end = graph.end(v);
+          for(int j = graph.begin(v); j < end; ++j) {
+            int i = graph.function(j);
+            if(base.is_active(i)) {
+              set_flag(scheduled, scheduled_index(i));
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    // II. Count the functions marked in the segment of each warp, which is made of the rows `[first, last)`.
+    int rows = static_cast<int>(scheduled.size() / 32);
+    int rows_per_warp = (rows + TPB / 32 - 1) / (TPB / 32);
+    int first = battery::min(warp * rows_per_warp, rows);
+    int last = battery::min(first + rows_per_warp, rows);
+    int marked = 0;
+    for(int r = first; r < last; ++r) {
+      marked += battery::popcount(scheduled[32 * r + lane]);
+    }
+    marked = lanes.reduce_add_sync(marked);
+    if(lane == 0) {
+      warp_totals[warp] = marked;
+    }
+    __syncthreads();
+    // The lane `l < warp` holds the number of functions marked in the segment of the warp `l`.
+    int position = lanes.reduce_add_sync(lane < warp ? warp_totals[lane] : 0);
+    int end_position = position + marked;
+
+    // III. List the functions marked, 32 at a time, and erase the flags, until this warp listed all the functions it counted.
+    for(int r = first; position < end_position; ++r) {
+      word_type flags = scheduled[32 * r + lane];
+      if(lanes.any_sync(flags != 0)) {
+        if(flags != 0) {
+          scheduled[32 * r + lane] = 0;
+        }
+        for(int j = 0; j < static_cast<int>(sizeof(word_type)); ++j) {
+          bool keep = (flags >> (8 * j)) & 1;
+          unsigned int mask = lanes.ballot_sync(keep);
+          if(keep) {
+            frontier[position + battery::popcount(mask & ((1u << lane) - 1u))] = r * row_size + 32 * j + lane;
+          }
+          position += battery::popcount(mask);
+        }
+      }
+    }
+    if(threadIdx.x == TPB - 1) {
+      count = position; // The last warp counted the functions of all the segments.
+      all = false;
+    }
+    // No barrier on exit: the caller synchronizes before reading the refined schedule (the engine does).
+  }
+
+  /** Schedule all the functions of `base`. */
+  __device__ void reset() {
+    erase_touched();
+    if(threadIdx.x == 0) {
+      all = true;
+    }
+  }
+
+  /** Schedule nothing. */
+  __device__ void clear() {
+    erase_touched();
+    if(threadIdx.x == 0) {
+      all = false;
+      count = 0;
     }
   }
 };

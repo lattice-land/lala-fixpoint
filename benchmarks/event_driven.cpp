@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <random>
+#include <type_traits>
 #include <vector>
 #include "battery/allocator.hpp"
 #include "battery/unique_ptr.hpp"
@@ -20,18 +21,33 @@ constexpr int INF = INT_MAX / 2;
 
 struct Edge { int from, to, weight; };
 
-enum class Algorithm { AC1, WARP_AC1, WORKLIST, WARP_WORKLIST };
-const char* names[] = {"AllOf", "AllOf, nested in warps", "Worklist", "Worklist, one warp per chunk"};
+enum class Algorithm { AC1, WARP_AC1, SPARSE, WARP_SPARSE, DENSE, WARP_DENSE };
+const char* names[] = {"AllOf", "AllOf, nested in warps", "SparseWorklistGPU", "SparseWorklistGPU, warps", "DenseWorklistGPU", "DenseWorklistGPU, warps"};
+
+/** `true` if a function relaxes a chunk of 32 edges, one per lane of a warp. */
+constexpr bool per_warp(Algorithm a) { return a == Algorithm::WARP_SPARSE || a == Algorithm::WARP_DENSE; }
+constexpr bool per_thread(Algorithm a) { return a == Algorithm::SPARSE || a == Algorithm::DENSE; }
 
 using Graph = DependencyGraph<bt::managed_allocator>;
 
-/** `dist` and `calls` are written by the blocks, `repeat` is the number of fixpoints computed by each block. */
 template <Algorithm A>
-__global__ void solve(const Graph* graph, const Edge* edges, int n, int num_vertices, int repeat, int* all_dist, unsigned long long* calls) {
-  using Worklist = WorklistGPU<Graph, bt::global_allocator>;
+using WorklistOf = std::conditional_t<A == Algorithm::DENSE || A == Algorithm::WARP_DENSE,
+  DenseWorklistGPU<Graph, bt::global_allocator, TPB>,
+  SparseWorklistGPU<Graph, bt::global_allocator>>;
+
+/** The vertex improved by the block `block` before its incremental fixpoint number `r`. */
+CUDA int improved_vertex(unsigned int block, unsigned int r, int num_vertices) {
+  return static_cast<int>((block * 7919u + r * 104729u + 1u) % num_vertices);
+}
+
+/** `dist` and `calls` are written by the blocks, `repeat` is the number of fixpoints computed by each block.
+ * If `incremental` is `true`, `dist` must be a fixpoint, and each fixpoint only propagates the improvement of one vertex. */
+template <Algorithm A>
+__global__ void solve(const Graph* graph, const Edge* edges, int n, int num_vertices, int repeat, bool incremental, int* all_dist, unsigned long long* calls) {
+  using Worklist = WorklistOf<A>;
   __shared__ __align__(8) unsigned char worklist_mem[sizeof(Worklist)];
   Worklist& worklist = *reinterpret_cast<Worklist*>(worklist_mem);
-  constexpr bool event_driven = A == Algorithm::WORKLIST || A == Algorithm::WARP_WORKLIST;
+  constexpr bool event_driven = per_thread(A) || per_warp(A);
   if constexpr(event_driven) {
     if(threadIdx.x == 0) {
       new(worklist_mem) Worklist(*graph);
@@ -47,11 +63,30 @@ __global__ void solve(const Graph* graph, const Edge* edges, int n, int num_vert
     return candidate < atomicMin(&dist[e.to], candidate) ? e.to : -1;
   };
   for(int r = 0; r < repeat; ++r) {
-    for(int v = threadIdx.x; v < num_vertices; v += blockDim.x) {
-      dist[v] = v == blockIdx.x % num_vertices ? 0 : INF;
+    if(incremental) {
+      if constexpr(event_driven) {
+        worklist.clear();
+        __syncthreads();
+      }
+      if(threadIdx.x == 0) {
+        int v = improved_vertex(blockIdx.x, r, num_vertices);
+        dist[v] -= dist[v] / 4;
+        if constexpr(event_driven) {
+          worklist.touch(v);
+        }
+      }
+      __syncthreads();
+      if constexpr(event_driven) {
+        worklist.refine();
+      }
     }
-    if constexpr(event_driven) {
-      worklist.reset();
+    else {
+      for(int v = threadIdx.x; v < num_vertices; v += blockDim.x) {
+        dist[v] = v == blockIdx.x % num_vertices ? 0 : INF;
+      }
+      if constexpr(event_driven) {
+        worklist.reset();
+      }
     }
     __syncthreads();
     auto relax_and_touch = [&](int i) {
@@ -59,10 +94,10 @@ __global__ void solve(const Graph* graph, const Edge* edges, int n, int num_vert
       if(v != -1) { worklist.touch(v); }
       return v != -1;
     };
-    if constexpr(A == Algorithm::WORKLIST) {
+    if constexpr(per_thread(A)) {
       BlockAsynchronousFixpointGPU{}.fixpoint(worklist, relax_and_touch);
     }
-    else if constexpr(A == Algorithm::WARP_WORKLIST) {
+    else if constexpr(per_warp(A)) {
       FixpointEngine<bt::WarpsOfBlock>{}.fixpoint(worklist, [&](int c) {
         int i = 32 * c + bt::ThisWarp{}.rank();
         return i < n && relax_and_touch(i); // The last chunk might be incomplete.
@@ -95,9 +130,9 @@ T* managed_array(size_t n) {
 
 /** \return `false` if a distance is wrong. */
 template <Algorithm A>
-bool run(const std::vector<Edge>& edges, int num_vertices, int num_blocks, int repeat, const std::vector<int>& expected, double& baseline_ms) {
+bool run(const std::vector<Edge>& edges, int num_vertices, int num_blocks, int repeat, bool incremental, const std::vector<int>& expected, double& baseline_ms) {
   int n = static_cast<int>(edges.size());
-  constexpr int chunk = A == Algorithm::WARP_WORKLIST ? 32 : 1; // The number of edges per function.
+  constexpr int chunk = per_warp(A) ? 32 : 1; // The number of edges per function.
   auto graph = bt::make_unique<Graph, bt::managed_allocator>(
     Graph((n + chunk - 1) / chunk, num_vertices, [&](int c, auto visit) {
       for(int i = chunk * c; i < std::min(n, chunk * (c + 1)); ++i) { visit(edges[i].from); }
@@ -110,15 +145,29 @@ bool run(const std::vector<Edge>& edges, int num_vertices, int num_blocks, int r
   CUDAEX(cudaMalloc(&dist, dist_size * sizeof(int)));
   auto* calls = managed_array<unsigned long long>(1);
   double best_ms = 0;
+  double best_construction_ms = 0;
+  auto time_ms = [&](int repeat) {
+    auto start = std::chrono::steady_clock::now();
+    solve<A><<<num_blocks, TPB>>>(graph.get(), device_edges, n, num_vertices, repeat, incremental, dist, calls);
+    CUDAEX(cudaDeviceSynchronize());
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  };
   // The first run migrates the graph to the device, it is not measured.
   for(int k = 0; k < 4; ++k) {
+    // The worklist is constructed once by a single thread of the block: we subtract this time.
+    double construction_ms = time_ms(0);
+    if(incremental) { // Start from a fixpoint, not measured.
+      solve<A><<<num_blocks, TPB>>>(graph.get(), device_edges, n, num_vertices, 1, false, dist, calls);
+      CUDAEX(cudaDeviceSynchronize());
+    }
     *calls = 0;
-    auto start = std::chrono::steady_clock::now();
-    solve<A><<<num_blocks, TPB>>>(graph.get(), device_edges, n, num_vertices, repeat, dist, calls);
-    CUDAEX(cudaDeviceSynchronize());
-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    if(k > 0) { best_ms = k == 1 ? ms : std::min(best_ms, ms); }
+    double ms = time_ms(repeat);
+    if(k > 0) {
+      best_ms = k == 1 ? ms : std::min(best_ms, ms);
+      best_construction_ms = k == 1 ? construction_ms : std::min(best_construction_ms, construction_ms);
+    }
   }
+  best_ms -= best_construction_ms;
   // All the blocks have different sources, we check the first one.
   std::vector<int> result(num_vertices);
   CUDAEX(cudaMemcpy(result.data(), dist, num_vertices * sizeof(int), cudaMemcpyDeviceToHost));
@@ -133,24 +182,32 @@ bool run(const std::vector<Edge>& edges, int num_vertices, int num_blocks, int r
   return ok;
 }
 
-bool benchmark(const char* name, const std::vector<Edge>& edges, int num_vertices, int num_blocks, int repeat) {
+bool benchmark(const char* name, const std::vector<Edge>& edges, int num_vertices, int num_blocks, int repeat, bool incremental = false) {
   int n = static_cast<int>(edges.size());
-  printf("%s: %d vertices, %d edges, %d blocks\n", name, num_vertices, n, num_blocks);
+  printf("%s%s: %d vertices, %d edges, %d blocks\n", name, incremental ? ", incremental" : "", num_vertices, n, num_blocks);
   std::vector<int> expected(num_vertices, INF);
   expected[0] = 0;
-  GaussSeidelIteration{}.fixpoint(n, [&](int i) {
+  auto relax = [&](int i) {
     int candidate = expected[edges[i].from] + edges[i].weight;
     if(candidate < expected[edges[i].to]) {
       expected[edges[i].to] = candidate;
       return true;
     }
     return false;
-  });
+  };
+  GaussSeidelIteration{}.fixpoint(n, relax);
+  for(int r = 0; incremental && r < repeat; ++r) {
+    int v = improved_vertex(0, r, num_vertices);
+    expected[v] -= expected[v] / 4;
+    GaussSeidelIteration{}.fixpoint(n, relax);
+  }
   double baseline_ms = 0;
-  bool ok = run<Algorithm::AC1>(edges, num_vertices, num_blocks, repeat, expected, baseline_ms);
-  ok &= run<Algorithm::WARP_AC1>(edges, num_vertices, num_blocks, repeat, expected, baseline_ms);
-  ok &= run<Algorithm::WORKLIST>(edges, num_vertices, num_blocks, repeat, expected, baseline_ms);
-  ok &= run<Algorithm::WARP_WORKLIST>(edges, num_vertices, num_blocks, repeat, expected, baseline_ms);
+  bool ok = run<Algorithm::AC1>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
+  ok &= run<Algorithm::WARP_AC1>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
+  ok &= run<Algorithm::SPARSE>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
+  ok &= run<Algorithm::WARP_SPARSE>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
+  ok &= run<Algorithm::DENSE>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
+  ok &= run<Algorithm::WARP_DENSE>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
   return ok;
 }
 
@@ -184,10 +241,17 @@ int main() {
   int num_blocks = 2 * prop.multiProcessorCount;
   printf("%s, %d threads per block\n", prop.name, TPB);
   std::mt19937 gen{42};
-  bool ok = benchmark("random", random_graph(10000, 40000, gen), 10000, num_blocks, 20);
+  auto random = random_graph(10000, 40000, gen);
+  bool ok = benchmark("random", random, 10000, num_blocks, 10);
+  ok &= benchmark("random", random, 10000, num_blocks, 20, true);
   auto grid = grid_graph(100, gen);
-  ok &= benchmark("grid", grid, 10000, num_blocks, 4);
+  ok &= benchmark("grid", grid, 10000, num_blocks, 3);
+  ok &= benchmark("grid", grid, 10000, num_blocks, 20, true);
   std::shuffle(grid.begin(), grid.end(), gen);
-  ok &= benchmark("grid, shuffled edges", grid, 10000, num_blocks, 4);
+  ok &= benchmark("grid, shuffled edges", grid, 10000, num_blocks, 2);
+  ok &= benchmark("grid, shuffled edges", grid, 10000, num_blocks, 20, true);
+  random = random_graph(50000, 200000, gen);
+  ok &= benchmark("large random", random, 50000, num_blocks, 1);
+  ok &= benchmark("large random", random, 50000, num_blocks, 4, true);
   return ok ? 0 : 1;
 }
