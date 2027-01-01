@@ -541,6 +541,193 @@ public:
   }
 };
 
+/** Same as `WorklistGPU`, but without atomic operations: the events touched and the functions scheduled are marked by flags, and `refine()` lists the functions marked with a prefix sum.
+ * `refine()` reads the flags of all the events and functions of the graph, whereas the cost of `WorklistGPU::refine()` only depends on the events touched.
+ * Hence, this class is meant for fixpoints scheduling many functions per iteration, and `WorklistGPU` for those scheduling very few of them.
+ * The functions in the schedule are sorted.
+ *
+ * \tparam TPB The number of threads per block, it must be equal to `blockDim.x` and a multiple of 32.
+ * \tparam Base The schedule from which the functions are drawn, see `WorklistGPU`.
+ *
+ * The object is shared by the threads of a block, and should be in shared memory.
+ * It uses `num_functions` integers, and about `num_functions + num_events` bytes obtained from `Allocator`.
+ *
+ * The flags are written concurrently without atomics, but only with the same value (1).
+ * They are read and erased by a single thread, and a barrier always separates these two phases.
+ */
+template <class Graph, class Allocator, int TPB, class Base = AllOf>
+  requires RetirableSchedule<Base>
+class WorklistNoAtomicGPU {
+  static_assert(TPB % 32 == 0, "The number of threads per block must be a multiple of 32.");
+
+public:
+  using graph_type = Graph;
+  using allocator_type = Allocator;
+  using base_type = Base;
+
+private:
+  /** Eight flags, of one byte each and equal to 0 or 1. */
+  using word_type = unsigned long long;
+  using flags_type = battery::vector<word_type, allocator_type>;
+
+  /** The warps read the flags of the functions by rows of 32 words, one per lane. */
+  static constexpr int row_size = 32 * sizeof(word_type);
+
+  const graph_type& graph;
+  base_type base;
+
+  /** The schedule is `frontier[0..count)`, or `base` if `all` is `true`.
+   * It is only read during an iteration, and only written during `refine()`. */
+  battery::vector<int, allocator_type> frontier;
+  int count;
+  bool all;
+
+  /** The flag `v` is set if the event `v` was touched since the last `refine()`. */
+  flags_type touched;
+
+  /** The flag `scheduled_index(i)` is set if the function `i` is in the next frontier.
+   * All the flags are equal to 0 outside of `refine()`. */
+  flags_type scheduled;
+
+  /** The number of functions scheduled by each warp, see `refine()`. */
+  int warp_totals[TPB / 32];
+
+  __device__ INLINE static void set_flag(flags_type& flags, int i) {
+    reinterpret_cast<unsigned char*>(flags.data())[i] = 1;
+  }
+
+  /** In a row, the function `32 * j + lane` is the byte `j` of the word `lane`.
+   * Hence, the lanes reading the byte `j` of their word read 32 consecutive functions. */
+  CUDA INLINE static constexpr int scheduled_index(int i) {
+    int k = i % row_size;
+    return (i - k) + (k % 32) * static_cast<int>(sizeof(word_type)) + k / 32;
+  }
+
+  /** Forget the events touched, with all the threads of the block. */
+  __device__ INLINE void erase_touched() {
+    for(size_t w = threadIdx.x; w < touched.size(); w += blockDim.x) {
+      touched[w] = 0;
+    }
+  }
+
+public:
+  /** Executed by a single thread. The graph is not copied, but `base` is. The schedule contains all the functions of `base`. */
+  __device__ WorklistNoAtomicGPU(const graph_type& graph, const base_type& base, const allocator_type& alloc = allocator_type())
+   : graph(graph), base(base)
+   , frontier(graph.num_functions(), alloc), count(0), all(true)
+   , touched((graph.num_events() + sizeof(word_type) - 1) / sizeof(word_type), word_type{0}, alloc)
+   , scheduled(static_cast<size_t>((graph.num_functions() + row_size - 1) / row_size) * 32, word_type{0}, alloc)
+  {}
+
+  /** Same as above with all the functions of the graph. */
+  __device__ WorklistNoAtomicGPU(const graph_type& graph, const allocator_type& alloc = allocator_type())
+    requires std::same_as<base_type, AllOf>
+   : WorklistNoAtomicGPU(graph, AllOf{graph.num_functions()}, alloc)
+  {}
+
+  /** The number of functions in the schedule. */
+  CUDA int size() const { return all ? base.size() : count; }
+
+  /** The `k`-th function of the schedule. */
+  CUDA int operator[](int k) const { return all ? base[k] : frontier[k]; }
+
+  /** Signal that the event `v` occurred. Several threads can call it concurrently. */
+  __device__ void touch(int v) {
+    set_flag(touched, v);
+  }
+
+  /** Schedule the active functions depending on the events touched since the last `refine()`.
+   *
+   * The functions marked are listed as in `ActiveSetGPU::refine()`: the position of a function is the number of functions marked in the previous warps, plus those in the previous lanes of its warp (computed with a ballot).
+   * However, each warp lists its own segment of the flags, instead of sharing each chunk with the other warps.
+   * This is possible because the flags are not overwritten by the list, contrary to `ActiveSetGPU` which compacts in place.
+   * Hence, the warps only synchronize once, to know how many functions are marked in the previous segments, instead of once per chunk.
+   */
+  __device__ void refine() {
+    assert(TPB == blockDim.x);
+    battery::ThisWarp lanes;
+    int warp = battery::WarpsOfBlock{}.rank();
+    int lane = lanes.rank();
+
+    // I. Mark the functions depending on the events touched.
+    for(size_t w = threadIdx.x; w < touched.size(); w += TPB) {
+      word_type flags = touched[w];
+      if(flags != 0) {
+        touched[w] = 0;
+        for(; flags != 0; flags &= flags - 1) {
+          int v = static_cast<int>(w * sizeof(word_type)) + battery::countr_zero(flags) / 8;
+          int end = graph.end(v);
+          for(int j = graph.begin(v); j < end; ++j) {
+            int i = graph.function(j);
+            if(base.is_active(i)) {
+              set_flag(scheduled, scheduled_index(i));
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    // II. Count the functions marked in the segment of each warp, which is made of the rows `[first, last)`.
+    int rows = static_cast<int>(scheduled.size() / 32);
+    int rows_per_warp = (rows + TPB / 32 - 1) / (TPB / 32);
+    int first = battery::min(warp * rows_per_warp, rows);
+    int last = battery::min(first + rows_per_warp, rows);
+    int marked = 0;
+    for(int r = first; r < last; ++r) {
+      marked += battery::popcount(scheduled[32 * r + lane]);
+    }
+    marked = lanes.reduce_add_sync(marked);
+    if(lane == 0) {
+      warp_totals[warp] = marked;
+    }
+    __syncthreads();
+    // The lane `l < warp` holds the number of functions marked in the segment of the warp `l`.
+    int position = lanes.reduce_add_sync(lane < warp ? warp_totals[lane] : 0);
+    int end_position = position + marked;
+
+    // III. List the functions marked, 32 at a time, and erase the flags, until this warp listed all the functions it counted.
+    for(int r = first; position < end_position; ++r) {
+      word_type flags = scheduled[32 * r + lane];
+      if(lanes.any_sync(flags != 0)) {
+        if(flags != 0) {
+          scheduled[32 * r + lane] = 0;
+        }
+        for(int j = 0; j < static_cast<int>(sizeof(word_type)); ++j) {
+          bool keep = (flags >> (8 * j)) & 1;
+          unsigned int mask = lanes.ballot_sync(keep);
+          if(keep) {
+            frontier[position + battery::popcount(mask & ((1u << lane) - 1u))] = r * row_size + 32 * j + lane;
+          }
+          position += battery::popcount(mask);
+        }
+      }
+    }
+    if(threadIdx.x == TPB - 1) {
+      count = position; // The last warp counted the functions of all the segments.
+      all = false;
+    }
+    // No barrier on exit: the caller synchronizes before reading the refined schedule (the engine does).
+  }
+
+  /** Schedule all the functions of `base`. */
+  __device__ void reset() {
+    erase_touched();
+    if(threadIdx.x == 0) {
+      all = true;
+    }
+  }
+
+  /** Schedule nothing. */
+  __device__ void clear() {
+    erase_touched();
+    if(threadIdx.x == 0) {
+      all = false;
+      count = 0;
+    }
+  }
+};
+
 #endif // __CUDACC__
 
 } // namespace lala

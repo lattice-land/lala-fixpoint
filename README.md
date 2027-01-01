@@ -57,6 +57,7 @@ A dynamic schedule also has `s.refine()`, which the engine calls between two ite
 | `ActiveSetCPU<Alloc>` | the active functions, sequential |
 | `ActiveSetGPU<Alloc, TPB>` | the active functions, shared by a block of `TPB` threads |
 | `WorklistGPU<Graph, Alloc, Base>` | the functions of the schedule `Base` (`AllOf` by default) depending on what changed, shared by a block (see below) |
+| `WorklistNoAtomicGPU<Graph, Alloc, TPB, Base>` | same as `WorklistGPU`, but sorted and gathered with a prefix sum instead of atomic operations |
 | `static_view(s)` | `s`, but the engine never refines it |
 
 An active set starts with all the functions active.
@@ -131,6 +132,25 @@ FixpointEngine<battery::WarpsOfBlock>{}.fixpoint(worklist, [&](int chunk) {
 
 Between two fixpoints, call `reset()`.
 If only a few variables changed since the last fixpoint was reached, call instead `clear()`, `touch(v)` for each of them, and `refine()`.
+
+### Without Atomic Operations
+
+`WorklistNoAtomicGPU` has the same interface as `WorklistGPU`, with the number of threads per block as additional template parameter:
+
+```cpp
+using Worklist = WorklistNoAtomicGPU<Graph, battery::global_allocator, TPB>;
+```
+
+It marks the events and the functions with flags, then lists the functions marked with a prefix sum over the block.
+`refine()` reads the flags of all the functions, whereas the cost of the one of `WorklistGPU` only depends on what was touched.
+Hence, the best choice depends on the number of functions scheduled in each iteration, as measured with `benchmarks/event_driven.cpp` (40000 functions, RTX A5000):
+
+| Functions scheduled | Use | Measured, with one function per thread |
+| ------------- | ------------- | ------------- |
+| many (e.g., fixpoint from scratch) | `WorklistNoAtomicGPU` | between 0.96x and 1.7x the speed of `WorklistGPU` |
+| very few (e.g., a local change) | `WorklistGPU` | between 1x and 2.3x the speed of `WorklistNoAtomicGPU` |
+
+With one chunk of 32 functions per warp, there are 32 times fewer flags to read, and `WorklistNoAtomicGPU` was faster or equivalent, except for local changes on a graph where close functions depend on each other (0.84x).
 
 ### Retiring Functions
 
