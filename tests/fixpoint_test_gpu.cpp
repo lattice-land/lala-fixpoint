@@ -378,7 +378,7 @@ void test_nested() {
   CUDAEX(cudaFree(counters));
 }
 
-/** V. WorklistGPU and WorklistNoAtomicGPU: shortest paths from the vertex 0.
+/** V. SparseWorklistGPU and DenseWorklistGPU: shortest paths from the vertex 0.
  * With `ThisBlock`, the function `i` relaxes the edge `i`, and depends on the distance of its source.
  * With `WarpsOfBlock`, the function `c` relaxes the 32 edges `32 * c, ..., 32 * c + 31`, one per lane. */
 
@@ -387,17 +387,17 @@ struct Edge { int from, to, weight; };
 using Graph = DependencyGraph<bt::managed_allocator>;
 
 /** The kinds of worklist tested. */
-struct Atomic {
+struct Sparse {
   template <class Base>
-  using worklist_type = WorklistGPU<Graph, bt::global_allocator, Base>;
-  static constexpr const char* name = "WorklistGPU";
+  using worklist_type = SparseWorklistGPU<Graph, bt::global_allocator, Base>;
+  static constexpr const char* name = "SparseWorklistGPU";
   static constexpr bool sorted = false;
 };
 
-struct NoAtomic {
+struct Dense {
   template <class Base>
-  using worklist_type = WorklistNoAtomicGPU<Graph, bt::global_allocator, TPB, Base>;
-  static constexpr const char* name = "WorklistNoAtomicGPU";
+  using worklist_type = DenseWorklistGPU<Graph, bt::global_allocator, TPB, Base>;
+  static constexpr const char* name = "DenseWorklistGPU";
   static constexpr bool sorted = true;
 };
 
@@ -610,7 +610,7 @@ void test_worklist(int n, int num_vertices) {
   CUDAEX(cudaFree(edges));
 }
 
-/** VI. WorklistGPU and WorklistNoAtomicGPU over an ActiveSetGPU: same as V, but a function is retired when the source distances it read are the final ones.
+/** VI. SparseWorklistGPU and DenseWorklistGPU over an ActiveSetGPU: same as V, but a function is retired when the source distances it read are the final ones.
  * The functions `0, 4, 8, ...` are never retired. */
 
 struct RetireResult {
@@ -763,8 +763,8 @@ int main() {
   test_stop();
   test_active_set();
   test_nested();
-  test_worklists<Atomic>();
-  test_worklists<NoAtomic>();
+  test_worklists<Sparse>();
+  test_worklists<Dense>();
   printf("%s (%d failure(s))\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
 }

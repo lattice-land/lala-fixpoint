@@ -56,8 +56,8 @@ A dynamic schedule also has `s.refine()`, which the engine calls between two ite
 | `AllOf{n}` | $f_0, \ldots, f_{n-1}$ |
 | `ActiveSetCPU<Alloc>` | the active functions, sequential |
 | `ActiveSetGPU<Alloc, TPB>` | the active functions, shared by a block of `TPB` threads |
-| `WorklistGPU<Graph, Alloc, Base>` | the functions of the schedule `Base` (`AllOf` by default) depending on what changed, shared by a block (see below) |
-| `WorklistNoAtomicGPU<Graph, Alloc, TPB, Base>` | same as `WorklistGPU`, but sorted and gathered with a prefix sum instead of atomic operations |
+| `SparseWorklistGPU<Graph, Alloc, Base>` | the functions of the schedule `Base` (`AllOf` by default) depending on what changed, shared by a block (see below) |
+| `DenseWorklistGPU<Graph, Alloc, TPB, Base>` | same as `SparseWorklistGPU`, but faster when many functions are scheduled (see below) |
 | `static_view(s)` | `s`, but the engine never refines it |
 
 An active set starts with all the functions active.
@@ -75,7 +75,7 @@ It needs a scratchpad of at least `scratchpad_size()` integers, preferably in sh
 
 ## Event-driven Fixpoint
 
-With the schedule `WorklistGPU`, an engine executes again only the functions depending on something that changed (AC3), whereas with `AllOf` it executes all of them in every iteration (AC1).
+With a worklist as schedule (`SparseWorklistGPU` or `DenseWorklistGPU`), an engine executes again only the functions depending on something that changed (AC3), whereas with `AllOf` it executes all of them in every iteration (AC1).
 `DependencyGraph` maps each event (usually a variable) to the functions depending on it.
 
 For the constraints `x = y <op> z`, the graph is built on the host:
@@ -89,7 +89,7 @@ auto graph = battery::make_unique<Graph, battery::managed_allocator>(Graph(num_c
 In the kernel, a function signals each event it triggers with `touch`, and returns `true` if and only if it triggered one:
 
 ```cpp
-using Worklist = WorklistGPU<Graph, battery::global_allocator>;
+using Worklist = SparseWorklistGPU<Graph, battery::global_allocator>;
 battery::unique_ptr<Worklist, battery::global_allocator> worklist_ptr;
 Worklist& worklist = battery::make_unique_block(worklist_ptr, *graph);
 
@@ -133,24 +133,27 @@ FixpointEngine<battery::WarpsOfBlock>{}.fixpoint(worklist, [&](int chunk) {
 Between two fixpoints, call `reset()`.
 If only a few variables changed since the last fixpoint was reached, call instead `clear()`, `touch(v)` for each of them, and `refine()`.
 
-### Without Atomic Operations
+### Sparse and Dense Worklists
 
-`WorklistNoAtomicGPU` has the same interface as `WorklistGPU`, with the number of threads per block as additional template parameter:
+The two worklists have the same interface, and differ in how they gather the functions to schedule:
+
+* `SparseWorklistGPU` appends them to a list with atomic operations. The cost of `refine()` only depends on what was touched.
+* `DenseWorklistGPU` marks them with flags, then lists them in order with a prefix sum over the block, without atomic operations. `refine()` reads the flags of all the functions.
+
+The dense worklist has the number of threads per block as additional template parameter:
 
 ```cpp
-using Worklist = WorklistNoAtomicGPU<Graph, battery::global_allocator, TPB>;
+using Worklist = DenseWorklistGPU<Graph, battery::global_allocator, TPB>;
 ```
 
-It marks the events and the functions with flags, then lists the functions marked with a prefix sum over the block.
-`refine()` reads the flags of all the functions, whereas the cost of the one of `WorklistGPU` only depends on what was touched.
-Hence, the best choice depends on the number of functions scheduled in each iteration, as measured with `benchmarks/event_driven.cpp` (40000 functions, RTX A5000):
+The best choice depends on the number of functions scheduled in each iteration, as measured with `benchmarks/event_driven.cpp` (40000 functions, RTX A5000):
 
 | Functions scheduled | Use | Measured, with one function per thread |
 | ------------- | ------------- | ------------- |
-| many (e.g., fixpoint from scratch) | `WorklistNoAtomicGPU` | between 0.96x and 1.7x the speed of `WorklistGPU` |
-| very few (e.g., a local change) | `WorklistGPU` | between 1x and 2.3x the speed of `WorklistNoAtomicGPU` |
+| many (e.g., fixpoint from scratch) | `DenseWorklistGPU` | between 0.96x and 1.7x the speed of `SparseWorklistGPU` |
+| very few (e.g., a local change) | `SparseWorklistGPU` | between 1x and 2.3x the speed of `DenseWorklistGPU` |
 
-With one chunk of 32 functions per warp, there are 32 times fewer flags to read, and `WorklistNoAtomicGPU` was faster or equivalent, except for local changes on a graph where close functions depend on each other (0.84x).
+With one chunk of 32 functions per warp, there are 32 times fewer flags to read, and `DenseWorklistGPU` was faster or equivalent, except for local changes on a graph where close functions depend on each other (0.84x).
 
 ### Retiring Functions
 
@@ -158,7 +161,7 @@ Over a static view of an active set, the worklist does not schedule the retired 
 
 ```cpp
 using ActiveSet = ActiveSetGPU<battery::global_allocator, TPB>;
-using Worklist = WorklistGPU<Graph, battery::global_allocator, StaticView<ActiveSet>>;
+using Worklist = SparseWorklistGPU<Graph, battery::global_allocator, StaticView<ActiveSet>>;
 Worklist& worklist = battery::make_unique_block(worklist_ptr, *graph, static_view(active));
 
 BlockAsynchronousFixpointGPU{}.fixpoint(worklist, [&](int i) {

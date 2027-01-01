@@ -21,19 +21,19 @@ constexpr int INF = INT_MAX / 2;
 
 struct Edge { int from, to, weight; };
 
-enum class Algorithm { AC1, WARP_AC1, WORKLIST, WARP_WORKLIST, NO_ATOMIC, WARP_NO_ATOMIC };
-const char* names[] = {"AllOf", "AllOf, nested in warps", "WorklistGPU", "WorklistGPU, warps", "WorklistNoAtomicGPU", "WorklistNoAtomicGPU, warps"};
+enum class Algorithm { AC1, WARP_AC1, SPARSE, WARP_SPARSE, DENSE, WARP_DENSE };
+const char* names[] = {"AllOf", "AllOf, nested in warps", "SparseWorklistGPU", "SparseWorklistGPU, warps", "DenseWorklistGPU", "DenseWorklistGPU, warps"};
 
 /** `true` if a function relaxes a chunk of 32 edges, one per lane of a warp. */
-constexpr bool per_warp(Algorithm a) { return a == Algorithm::WARP_WORKLIST || a == Algorithm::WARP_NO_ATOMIC; }
-constexpr bool per_thread(Algorithm a) { return a == Algorithm::WORKLIST || a == Algorithm::NO_ATOMIC; }
+constexpr bool per_warp(Algorithm a) { return a == Algorithm::WARP_SPARSE || a == Algorithm::WARP_DENSE; }
+constexpr bool per_thread(Algorithm a) { return a == Algorithm::SPARSE || a == Algorithm::DENSE; }
 
 using Graph = DependencyGraph<bt::managed_allocator>;
 
 template <Algorithm A>
-using WorklistOf = std::conditional_t<A == Algorithm::NO_ATOMIC || A == Algorithm::WARP_NO_ATOMIC,
-  WorklistNoAtomicGPU<Graph, bt::global_allocator, TPB>,
-  WorklistGPU<Graph, bt::global_allocator>>;
+using WorklistOf = std::conditional_t<A == Algorithm::DENSE || A == Algorithm::WARP_DENSE,
+  DenseWorklistGPU<Graph, bt::global_allocator, TPB>,
+  SparseWorklistGPU<Graph, bt::global_allocator>>;
 
 /** The vertex improved by the block `block` before its incremental fixpoint number `r`. */
 CUDA int improved_vertex(unsigned int block, unsigned int r, int num_vertices) {
@@ -204,10 +204,10 @@ bool benchmark(const char* name, const std::vector<Edge>& edges, int num_vertice
   double baseline_ms = 0;
   bool ok = run<Algorithm::AC1>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
   ok &= run<Algorithm::WARP_AC1>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
-  ok &= run<Algorithm::WORKLIST>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
-  ok &= run<Algorithm::WARP_WORKLIST>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
-  ok &= run<Algorithm::NO_ATOMIC>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
-  ok &= run<Algorithm::WARP_NO_ATOMIC>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
+  ok &= run<Algorithm::SPARSE>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
+  ok &= run<Algorithm::WARP_SPARSE>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
+  ok &= run<Algorithm::DENSE>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
+  ok &= run<Algorithm::WARP_DENSE>(edges, num_vertices, num_blocks, repeat, incremental, expected, baseline_ms);
   return ok;
 }
 
