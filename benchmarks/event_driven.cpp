@@ -20,19 +20,18 @@ constexpr int INF = INT_MAX / 2;
 
 struct Edge { int from, to, weight; };
 
-enum class Algorithm { AC1, WARP_AC1, PER_THREAD, PER_WARP };
-const char* names[] = {"AllOf", "AllOf, nested in warps", "PER_THREAD", "PER_WARP"};
+enum class Algorithm { AC1, WARP_AC1, WORKLIST, WARP_WORKLIST };
+const char* names[] = {"AllOf", "AllOf, nested in warps", "Worklist", "Worklist, one warp per chunk"};
 
-template <Algorithm A>
-using Graph = DependencyGraph<A == Algorithm::PER_THREAD ? Granularity::PER_THREAD : Granularity::PER_WARP, bt::managed_allocator>;
+using Graph = DependencyGraph<bt::managed_allocator>;
 
 /** `dist` and `calls` are written by the blocks, `repeat` is the number of fixpoints computed by each block. */
 template <Algorithm A>
-__global__ void solve(const Graph<A>* graph, const Edge* edges, int n, int num_vertices, int repeat, int* all_dist, unsigned long long* calls) {
-  using Worklist = WorklistGPU<Graph<A>, bt::global_allocator>;
+__global__ void solve(const Graph* graph, const Edge* edges, int n, int num_vertices, int repeat, int* all_dist, unsigned long long* calls) {
+  using Worklist = WorklistGPU<Graph, bt::global_allocator>;
   __shared__ __align__(8) unsigned char worklist_mem[sizeof(Worklist)];
   Worklist& worklist = *reinterpret_cast<Worklist*>(worklist_mem);
-  constexpr bool event_driven = A == Algorithm::PER_THREAD || A == Algorithm::PER_WARP;
+  constexpr bool event_driven = A == Algorithm::WORKLIST || A == Algorithm::WARP_WORKLIST;
   if constexpr(event_driven) {
     if(threadIdx.x == 0) {
       new(worklist_mem) Worklist(*graph);
@@ -55,11 +54,18 @@ __global__ void solve(const Graph<A>* graph, const Edge* edges, int n, int num_v
       worklist.reset();
     }
     __syncthreads();
-    if constexpr(event_driven) {
-      event_driven_fixpoint(worklist, [&](int i) {
-        int v = relax(i);
-        if(v != -1) { worklist.touch(v); }
-        return v != -1;
+    auto relax_and_touch = [&](int i) {
+      int v = relax(i);
+      if(v != -1) { worklist.touch(v); }
+      return v != -1;
+    };
+    if constexpr(A == Algorithm::WORKLIST) {
+      BlockAsynchronousFixpointGPU{}.fixpoint(worklist, relax_and_touch);
+    }
+    else if constexpr(A == Algorithm::WARP_WORKLIST) {
+      FixpointEngine<bt::WarpsOfBlock>{}.fixpoint(worklist, [&](int c) {
+        int i = 32 * c + bt::ThisWarp{}.rank();
+        return i < n && relax_and_touch(i); // The last chunk might be incomplete.
       });
     }
     else if constexpr(A == Algorithm::AC1) {
@@ -91,8 +97,11 @@ T* managed_array(size_t n) {
 template <Algorithm A>
 bool run(const std::vector<Edge>& edges, int num_vertices, int num_blocks, int repeat, const std::vector<int>& expected, double& baseline_ms) {
   int n = static_cast<int>(edges.size());
-  auto graph = bt::make_unique<Graph<A>, bt::managed_allocator>(
-    Graph<A>(n, num_vertices, [&](int i, auto visit) { visit(edges[i].from); }));
+  constexpr int chunk = A == Algorithm::WARP_WORKLIST ? 32 : 1; // The number of edges per function.
+  auto graph = bt::make_unique<Graph, bt::managed_allocator>(
+    Graph((n + chunk - 1) / chunk, num_vertices, [&](int c, auto visit) {
+      for(int i = chunk * c; i < std::min(n, chunk * (c + 1)); ++i) { visit(edges[i].from); }
+    }));
   Edge* device_edges;
   int* dist;
   size_t dist_size = static_cast<size_t>(num_blocks) * num_vertices;
@@ -116,7 +125,7 @@ bool run(const std::vector<Edge>& edges, int num_vertices, int num_blocks, int r
   bool ok = result == expected;
   if(A == Algorithm::AC1) { baseline_ms = best_ms; }
   double fixpoints = static_cast<double>(num_blocks) * repeat;
-  printf("  %-24s %10.0f fixpoints/s %7.2fx %12.0f calls/fixpoint  %s\n", names[static_cast<int>(A)],
+  printf("  %-28s %10.0f fixpoints/s %7.2fx %12.0f calls/fixpoint  %s\n", names[static_cast<int>(A)],
     fixpoints / best_ms * 1000, baseline_ms / best_ms, *calls / fixpoints, ok ? "ok" : "WRONG");
   CUDAEX(cudaFree(calls));
   CUDAEX(cudaFree(dist));
@@ -140,8 +149,8 @@ bool benchmark(const char* name, const std::vector<Edge>& edges, int num_vertice
   double baseline_ms = 0;
   bool ok = run<Algorithm::AC1>(edges, num_vertices, num_blocks, repeat, expected, baseline_ms);
   ok &= run<Algorithm::WARP_AC1>(edges, num_vertices, num_blocks, repeat, expected, baseline_ms);
-  ok &= run<Algorithm::PER_THREAD>(edges, num_vertices, num_blocks, repeat, expected, baseline_ms);
-  ok &= run<Algorithm::PER_WARP>(edges, num_vertices, num_blocks, repeat, expected, baseline_ms);
+  ok &= run<Algorithm::WORKLIST>(edges, num_vertices, num_blocks, repeat, expected, baseline_ms);
+  ok &= run<Algorithm::WARP_WORKLIST>(edges, num_vertices, num_blocks, repeat, expected, baseline_ms);
   return ok;
 }
 
