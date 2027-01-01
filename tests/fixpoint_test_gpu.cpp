@@ -503,18 +503,33 @@ std::vector<int> shortest_paths(const Edge* edges, int n, std::vector<int> dist)
   return dist;
 }
 
-template <class Group>
-void test_worklist(int n, int num_vertices) {
+Edge* random_edges(int n, int num_vertices) {
   Edge* edges = managed_array<Edge>(n);
-  int* initial_dist = managed_array<int>(num_vertices);
-  int* dist = managed_array<int>(3 * num_vertices);
-  WorklistResult* r = managed_array<WorklistResult>(1);
   std::mt19937 gen{42};
   std::uniform_int_distribution<int> vertex{0, num_vertices - 1};
   std::uniform_int_distribution<int> weight{1, 100};
   for(int i = 0; i < n; ++i) {
     edges[i] = Edge{vertex(gen), vertex(gen), weight(gen)};
   }
+  return edges;
+}
+
+/** Map each vertex to the functions relaxing an edge starting from it. */
+template <class Group>
+auto make_graph(const Edge* edges, int n, int num_vertices) {
+  constexpr int chunk = chunk_size<Group>;
+  return bt::make_unique<Graph, bt::managed_allocator>(
+    Graph((n + chunk - 1) / chunk, num_vertices, [&](int c, auto visit) {
+      for(int i = chunk * c; i < std::min(n, chunk * (c + 1)); ++i) { visit(edges[i].from); }
+    }));
+}
+
+template <class Group>
+void test_worklist(int n, int num_vertices) {
+  Edge* edges = random_edges(n, num_vertices);
+  int* initial_dist = managed_array<int>(num_vertices);
+  int* dist = managed_array<int>(3 * num_vertices);
+  WorklistResult* r = managed_array<WorklistResult>(1);
   std::fill(initial_dist, initial_dist + num_vertices, INF);
   initial_dist[0] = 0;
   const int new_source = num_vertices / 2;
@@ -523,15 +538,11 @@ void test_worklist(int n, int num_vertices) {
   expected_incremental[new_source] = 0;
   expected_incremental = shortest_paths(edges, n, expected_incremental);
 
-  constexpr int chunk = chunk_size<Group>;
-  auto graph = bt::make_unique<Graph, bt::managed_allocator>(
-    Graph((n + chunk - 1) / chunk, num_vertices, [&](int c, auto visit) {
-      for(int i = chunk * c; i < std::min(n, chunk * (c + 1)); ++i) { visit(edges[i].from); }
-    }));
+  auto graph = make_graph<Group>(edges, n, num_vertices);
   worklist_kernel<Group><<<1, TPB>>>(graph.get(), edges, n, initial_dist, new_source, dist, r);
   CUDAEX(cudaDeviceSynchronize());
   printf("worklist %s: %d iterations and %d calls (%d edges), incremental: %d iterations and %d calls\n",
-    chunk == 1 ? "per thread" : "per warp", r->iterations, r->calls, n, r->iterations_incremental, r->calls_incremental);
+    chunk_size<Group> == 1 ? "per thread" : "per warp", r->iterations, r->calls, n, r->iterations_incremental, r->calls_incremental);
   CHECK(std::equal(expected.begin(), expected.end(), dist));
   CHECK(std::equal(expected.begin(), expected.end(), dist + num_vertices));
   CHECK(std::equal(expected_incremental.begin(), expected_incremental.end(), dist + 2 * num_vertices));
@@ -548,6 +559,138 @@ void test_worklist(int n, int num_vertices) {
   CUDAEX(cudaFree(edges));
 }
 
+/** VI. WorklistGPU over an ActiveSetGPU: same as V, but a function is retired when the source distances it read are the final ones.
+ * The functions `0, 4, 8, ...` are never retired. */
+
+struct RetireResult {
+  int iterations, iterations_after_reset, calls_after_retire;
+  int active_size;
+  int reset_size, reset_ok;     // The schedule after `worklist.reset()`.
+  int touched_size, touched_ok; // The schedule after touching all the vertices.
+};
+
+/** `dist` has two rows of `num_vertices` distances: from scratch, and after activating all the functions again. */
+template <class Group>
+__global__ void retire_kernel(const Graph* graph, const Edge* edges, int n, const int* initial_dist, const int* final_dist, int* dist, RetireResult* r) {
+  using ActiveSet = ActiveSetGPU<bt::global_allocator, TPB>;
+  using Worklist = WorklistGPU<Graph, bt::global_allocator, StaticView<ActiveSet>>;
+  static_assert(DynamicSchedule<Worklist>);
+  bt::unique_ptr<bt::vector<int, bt::global_allocator>, bt::global_allocator> scratchpad_ptr;
+  auto& scratchpad = bt::make_unique_block(scratchpad_ptr, ActiveSet::scratchpad_size());
+  bt::unique_ptr<ActiveSet, bt::global_allocator> active_ptr;
+  ActiveSet& active = bt::make_unique_block(active_ptr, graph->num_functions(), scratchpad);
+  bt::unique_ptr<Worklist, bt::global_allocator> worklist_ptr;
+  Worklist& worklist = bt::make_unique_block(worklist_ptr, *graph, static_view(active));
+  int num_vertices = graph->num_events();
+  int* d = dist;
+  auto fixpoint = [&]() {
+    return FixpointEngine<Group>{}.fixpoint(worklist, [&](int k) {
+      if(!active.is_active(k)) {
+        atomicAdd(&r->calls_after_retire, 1);
+      }
+      int i = k;
+      if constexpr(chunk_size<Group> > 1) {
+        i = chunk_size<Group> * k + bt::ThisWarp{}.rank();
+      }
+      bool changed = false;
+      bool entailed = true; // The lanes without edge do not prevent the last chunk from being retired.
+      if(i < n) {
+        Edge e = edges[i];
+        int from = atomicAdd(&d[e.from], 0);
+        entailed = from == final_dist[e.from];
+        changed = from + e.weight < atomicMin(&d[e.to], from + e.weight);
+        if(changed) {
+          worklist.touch(e.to);
+        }
+      }
+      if constexpr(chunk_size<Group> > 1) {
+        entailed = !bt::ThisWarp{}.any_sync(!entailed);
+      }
+      if(entailed && k % 4 != 0) {
+        active.deactivate(k);
+      }
+      return changed;
+    });
+  };
+  /** `ok` is 1 if the worklist only contains functions that are never retired. */
+  auto check_schedule = [&](int& size, int& ok) {
+    if(threadIdx.x == 0) {
+      size = worklist.size();
+      ok = 1;
+      for(int k = 0; k < worklist.size(); ++k) {
+        ok &= worklist[k] % 4 == 0;
+      }
+    }
+    __syncthreads();
+  };
+  // 1. From scratch.
+  copy_dist(d, initial_dist, num_vertices);
+  int iterations = fixpoint();
+  active.refine(); // No barrier needed before: the fixpoint ends with a barrier.
+  __syncthreads();
+  int active_size = active.size();
+  // 2. The functions retired are not scheduled, neither by `reset` nor by `refine`.
+  worklist.reset();
+  __syncthreads();
+  check_schedule(r->reset_size, r->reset_ok);
+  worklist.clear();
+  __syncthreads();
+  for(int v = threadIdx.x; v < num_vertices; v += blockDim.x) {
+    worklist.touch(v);
+  }
+  __syncthreads();
+  worklist.refine();
+  __syncthreads();
+  check_schedule(r->touched_size, r->touched_ok);
+  // 3. Backtrack: activate all the functions, and start again.
+  active.reset();
+  worklist.reset();
+  d = dist + num_vertices;
+  copy_dist(d, initial_dist, num_vertices); // It ends with a barrier.
+  int iterations_after_reset = fixpoint();
+  if(threadIdx.x == 0) {
+    r->iterations = iterations;
+    r->active_size = active_size;
+    r->iterations_after_reset = iterations_after_reset;
+  }
+  __syncthreads(); // All the threads are done with `worklist` and `active` before they are destroyed.
+}
+
+template <class Group>
+void test_retire(int n, int num_vertices) {
+  Edge* edges = random_edges(n, num_vertices);
+  int* initial_dist = managed_array<int>(num_vertices);
+  int* final_dist = managed_array<int>(num_vertices);
+  int* dist = managed_array<int>(2 * num_vertices);
+  RetireResult* r = managed_array<RetireResult>(1);
+  std::fill(initial_dist, initial_dist + num_vertices, INF);
+  initial_dist[0] = 0;
+  auto expected = shortest_paths(edges, n, std::vector<int>(initial_dist, initial_dist + num_vertices));
+  std::copy(expected.begin(), expected.end(), final_dist);
+
+  auto graph = make_graph<Group>(edges, n, num_vertices);
+  retire_kernel<Group><<<1, TPB>>>(graph.get(), edges, n, initial_dist, final_dist, dist, r);
+  CUDAEX(cudaDeviceSynchronize());
+  printf("worklist over an active set %s: %d iterations, %d functions still active out of %d, %d calls after retirement\n",
+    chunk_size<Group> == 1 ? "per thread" : "per warp", r->iterations, r->active_size, graph->num_functions(), r->calls_after_retire);
+  CHECK(std::equal(expected.begin(), expected.end(), dist));
+  CHECK(std::equal(expected.begin(), expected.end(), dist + num_vertices));
+  CHECK(r->iterations > 1);
+  CHECK(r->iterations_after_reset > 1);
+  CHECK(r->calls_after_retire == 0);
+  int never_retired = (graph->num_functions() + 3) / 4; // The multiples of 4.
+  CHECK(r->active_size == never_retired);
+  CHECK(r->reset_size == never_retired);
+  CHECK(r->reset_ok == 1);
+  CHECK(r->touched_size == never_retired); // Each function depends on at least one vertex.
+  CHECK(r->touched_ok == 1);
+  CUDAEX(cudaFree(r));
+  CUDAEX(cudaFree(dist));
+  CUDAEX(cudaFree(final_dist));
+  CUDAEX(cudaFree(initial_dist));
+  CUDAEX(cudaFree(edges));
+}
+
 int main() {
   test_minimum();
   test_stop();
@@ -555,6 +698,8 @@ int main() {
   test_nested();
   test_worklist<bt::ThisBlock>(10007, 2000); // Not a multiple of TPB.
   test_worklist<bt::WarpsOfBlock>(10007, 2000);
+  test_retire<bt::ThisBlock>(10007, 2000);
+  test_retire<bt::WarpsOfBlock>(10007, 2000);
   printf("%s (%d failure(s))\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
 }

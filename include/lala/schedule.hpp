@@ -27,11 +27,18 @@ concept Schedule = requires(const S& s, int k) {
 template <class S>
 concept DynamicSchedule = Schedule<S> && requires(S& s) { s.refine(); };
 
+/** A schedule from which functions can be retired: `s.is_active(i)` is `false` if the function `i` must not be executed anymore, even if it is still in the schedule. */
+template <class S>
+concept RetirableSchedule = Schedule<S> && requires(const S& s, int i) {
+  { s.is_active(i) } -> std::convertible_to<bool>;
+};
+
 /** The static schedule of all the functions `0, ..., n-1`. */
 struct AllOf {
   int n;
   CUDA INLINE constexpr int size() const { return n; }
   CUDA INLINE constexpr int operator[](int k) const { return k; }
+  CUDA INLINE constexpr bool is_active(int) const { return true; }
 };
 
 /** A static view of the schedule `s`: the fixpoint engine never calls `s.refine()` on it.
@@ -54,6 +61,9 @@ public:
   CUDA explicit StaticView(const S& s): s(s) {}
   CUDA INLINE int size() const { return s.size(); }
   CUDA INLINE int operator[](int k) const { return s[k]; }
+
+  /** Up to date even if `s` was not refined since the last `s.deactivate(i)`. */
+  CUDA INLINE bool is_active(int i) const requires RetirableSchedule<S> { return s.is_active(i); }
 };
 
 template <class S>
@@ -397,17 +407,39 @@ public:
  *
  * As in `ActiveSetGPU`, the collective methods `refine()`, `reset()` and `clear()` synchronize neither on entry nor on exit.
  * Between two fixpoints, call `reset()`, or `clear()`, `touch(v)` for each change, and `refine()`.
+ *
+ * \tparam Base The schedule from which the functions are drawn: all of them by default.
+ * With a static view of an active set, the functions retired are not scheduled anymore:
+ * \code
+ * using Worklist = WorklistGPU<Graph, Allocator, StaticView<ActiveSet>>;
+ * Worklist& worklist = bt::make_unique_block(worklist_ptr, graph, static_view(active));
+ * BlockAsynchronousFixpointGPU{}.fixpoint(worklist, [&](int i) {
+ *   int v = deduce(i);
+ *   if(v != -1) { worklist.touch(v); }
+ *   if(entailed(i)) { active.deactivate(i); }
+ *   return v != -1;
+ * });
+ * active.refine(); // The fixpoint ends with a barrier, so we can refine right away.
+ * __syncthreads();
+ * \endcode
+ * `refine()` reads `active.is_active(i)`, so it must be separated from the last `active.deactivate(i)` by a barrier (the engine does it), but the active set does not need to be refined during the fixpoint.
+ * After `reset()`, the schedule is the active set itself: the functions retired since the last `active.refine()` are executed once more.
+ * If the retired functions might change something again (e.g., after backtracking), call `active.reset()` and `reset()`.
+ * With `battery::WarpsOfBlock`, the active set is over the chunks as well: retire a chunk when its 32 functions can be retired.
  */
-template <class Graph, class Allocator>
+template <class Graph, class Allocator, class Base = AllOf>
+  requires RetirableSchedule<Base>
 class WorklistGPU {
 public:
   using graph_type = Graph;
   using allocator_type = Allocator;
+  using base_type = Base;
 
 private:
   const graph_type& graph;
+  base_type base;
 
-  /** The schedule is `frontier[0..count)`, or all the functions if `all` is `true`.
+  /** The schedule is `frontier[0..count)`, or `base` if `all` is `true`.
    * It is only read during an iteration, and only written during `refine()`. */
   battery::vector<int, allocator_type> frontier;
   int count;
@@ -443,19 +475,25 @@ private:
   }
 
 public:
-  /** Executed by a single thread. The graph is not copied. The schedule contains all the functions. */
-  __device__ WorklistGPU(const graph_type& graph, const allocator_type& alloc = allocator_type())
-   : graph(graph)
+  /** Executed by a single thread. The graph is not copied, but `base` is. The schedule contains all the functions of `base`. */
+  __device__ WorklistGPU(const graph_type& graph, const base_type& base, const allocator_type& alloc = allocator_type())
+   : graph(graph), base(base)
    , frontier(graph.num_functions(), alloc), count(0), all(true)
    , touched(graph.num_events(), alloc), num_touched(0), next_count(0)
    , event_stamps(graph.num_events(), 0u, alloc), function_stamps(graph.num_functions(), 0u, alloc), epoch(1)
   {}
 
+  /** Same as above with all the functions of the graph. */
+  __device__ WorklistGPU(const graph_type& graph, const allocator_type& alloc = allocator_type())
+    requires std::same_as<base_type, AllOf>
+   : WorklistGPU(graph, AllOf{graph.num_functions()}, alloc)
+  {}
+
   /** The number of functions in the schedule. */
-  CUDA int size() const { return all ? graph.num_functions() : count; }
+  CUDA int size() const { return all ? base.size() : count; }
 
   /** The `k`-th function of the schedule. */
-  CUDA int operator[](int k) const { return all ? k : frontier[k]; }
+  CUDA int operator[](int k) const { return all ? base[k] : frontier[k]; }
 
   /** Signal that the event `v` occurred. Several threads can call it concurrently. */
   __device__ void touch(int v) {
@@ -464,14 +502,14 @@ public:
     }
   }
 
-  /** Schedule the functions depending on the events touched since the last `refine()`. */
+  /** Schedule the active functions depending on the events touched since the last `refine()`. */
   __device__ void refine() {
     for(int k = threadIdx.x; k < num_touched; k += blockDim.x) {
       int v = touched[k];
       int end = graph.end(v);
       for(int j = graph.begin(v); j < end; ++j) {
         int i = graph.function(j);
-        if(first_visit(function_stamps[i])) {
+        if(base.is_active(i) && first_visit(function_stamps[i])) {
           frontier[atomicAdd(&next_count, 1)] = i;
         }
       }
@@ -485,7 +523,7 @@ public:
     }
   }
 
-  /** Schedule all the functions. */
+  /** Schedule all the functions of `base`. */
   __device__ void reset() {
     if(threadIdx.x == 0) {
       all = true;

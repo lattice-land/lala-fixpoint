@@ -185,6 +185,33 @@ TEST(ActiveSetCPU, ResetWithPendingDeactivation) {
   EXPECT_TRUE(active.is_active(2));
 }
 
+static_assert(RetirableSchedule<AllOf>);
+static_assert(RetirableSchedule<ActiveSetCPU<>>);
+static_assert(RetirableSchedule<StaticView<ActiveSetCPU<>>>);
+static_assert(AllOf{3}.is_active(2));
+
+/** A schedule from which no function can be retired. */
+struct EvenFunctions {
+  int n;
+  int size() const { return n / 2; }
+  int operator[](int k) const { return 2 * k; }
+};
+static_assert(Schedule<StaticView<EvenFunctions>>);
+static_assert(!RetirableSchedule<StaticView<EvenFunctions>>);
+
+TEST(StaticView, IsActive) {
+  const int n = 6;
+  ActiveSetCPU<> active(n);
+  auto view = static_view(active);
+  EXPECT_TRUE(view.is_active(2));
+  active.deactivate(2);
+  EXPECT_FALSE(view.is_active(2)); // Visible before `refine`...
+  EXPECT_EQ(view.size(), n);       // ...although the function is still in the schedule.
+  active.refine();
+  EXPECT_FALSE(view.is_active(2));
+  EXPECT_EQ(view.size(), n - 1);
+}
+
 /** The functions depending on the event `v`. */
 template <class Graph>
 std::vector<int> functions_of(const Graph& graph, int v) {
