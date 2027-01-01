@@ -74,39 +74,53 @@ It needs a scratchpad of at least `scratchpad_size()` integers, preferably in sh
 
 ## Event-driven Fixpoint
 
-`event_driven_fixpoint` executes again only the functions depending on something that changed (AC3), whereas `AllOf` executes all of them in every iteration (AC1).
-`DependencyGraph` maps each event (usually a variable) to the functions depending on it, and `WorklistGPU` is the schedule.
+With the schedule `WorklistGPU`, an engine executes again only the functions depending on something that changed (AC3), whereas with `AllOf` it executes all of them in every iteration (AC1).
+`DependencyGraph` maps each event (usually a variable) to the functions depending on it.
 
 For the constraints `x = y <op> z`, the graph is built on the host:
 
 ```cpp
-using Graph = DependencyGraph<Granularity::PER_WARP, battery::managed_allocator>;
-auto graph = battery::make_unique<Graph, battery::managed_allocator>(
-  Graph(num_constraints, num_vars, [&](int i, auto visit) {
-    visit(c[i].x); visit(c[i].y); visit(c[i].z);
-  }));
+using Graph = DependencyGraph<battery::managed_allocator>;
+auto deps = [&](int i, auto visit) { visit(c[i].x); visit(c[i].y); visit(c[i].z); };
+auto graph = battery::make_unique<Graph, battery::managed_allocator>(Graph(num_constraints, num_vars, deps));
 ```
 
-In the kernel:
+In the kernel, a function signals each event it triggers with `touch`, and returns `true` if and only if it triggered one:
 
 ```cpp
 using Worklist = WorklistGPU<Graph, battery::global_allocator>;
 battery::unique_ptr<Worklist, battery::global_allocator> worklist_ptr;
 Worklist& worklist = battery::make_unique_block(worklist_ptr, *graph);
 
-event_driven_fixpoint(worklist, [&](int i) {
+auto f = [&](int i) {
   int changed = deduce(i);  // the bits 0, 1 and 2 are set if `x`, `y` and `z` changed
   if(changed & 1) { worklist.touch(c[i].x); }
   if(changed & 2) { worklist.touch(c[i].y); }
   if(changed & 4) { worklist.touch(c[i].z); }
   return changed != 0;
+};
+BlockAsynchronousFixpointGPU{}.fixpoint(worklist, f, must_stop);
+```
+
+To schedule the constraints by warp, define a function as a chunk of 32 consecutive constraints, both in the graph and in the kernel:
+
+```cpp
+// On the host: a chunk depends on the variables of all its constraints.
+Graph((num_constraints + 31) / 32, num_vars, [&](int chunk, auto visit) {
+  for(int i = 32 * chunk; i < std::min(num_constraints, 32 * chunk + 32); ++i) { deps(i, visit); }
+});
+
+// In the kernel: each lane executes one constraint of the chunk.
+FixpointEngine<battery::WarpsOfBlock>{}.fixpoint(worklist, [&](int chunk) {
+  int i = 32 * chunk + battery::ThisWarp{}.rank();
+  return i < num_constraints && f(i);  // the last chunk might be incomplete
 }, must_stop);
 ```
 
-| Granularity | Scheduling unit | In comparison |
+| Engine | Scheduling unit | In comparison |
 | ------------- | ------------- | ------------- |
-| `PER_THREAD` | 1 function per thread | executes the fewest functions |
-| `PER_WARP` | 32 consecutive functions per warp | more regular memory accesses, fewer atomic operations |
+| `BlockAsynchronousFixpointGPU` | 1 constraint per thread | executes the fewest constraints |
+| `FixpointEngine<battery::WarpsOfBlock>` | 32 consecutive constraints per warp | more regular memory accesses, fewer atomic operations |
 
 | Operation | Programming notation |
 | ------------- | ------------- |

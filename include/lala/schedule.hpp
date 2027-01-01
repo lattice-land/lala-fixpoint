@@ -146,65 +146,6 @@ public:
   }
 };
 
-/** How an event-driven schedule distributes the functions: one per thread, or 32 consecutive ones (a tile) per warp. */
-enum class Granularity { PER_THREAD, PER_WARP };
-
-/** Map each event (usually a variable) to the tiles of functions depending on it, in compressed sparse row format.
- * It is built once on the host, and is read-only afterwards. */
-template <Granularity G, class Allocator = battery::standard_allocator>
-class DependencyGraph {
-public:
-  using allocator_type = Allocator;
-  static constexpr Granularity granularity = G;
-  static constexpr int tile_size = G == Granularity::PER_THREAD ? 1 : 32;
-
-private:
-  int n;
-  battery::vector<int, allocator_type> offsets;
-  battery::vector<int, allocator_type> tiles;
-
-  /** Call `f(v, t)` once per tile `t` and event `v` such that a function of `t` depends on `v`. */
-  template <class Deps, class F>
-  void for_each_dependency(const Deps& deps, const F& f) const {
-    // The last tile in which each event was seen (`offsets.size()` instead of `num_events()` avoids a wrong GCC warning).
-    battery::vector<int> seen(offsets.size(), -1);
-    for(int i = 0; i < n; ++i) {
-      int t = i / tile_size;
-      deps(i, [&](int v) {
-        assert(v >= 0 && v < num_events());
-        if(seen[v] != t) {
-          seen[v] = t;
-          f(v, t);
-        }
-      });
-    }
-  }
-
-public:
-  /** `deps(i, visit)` must call `visit(v)` for each event `v` the function `i` depends on. */
-  template <class Deps>
-  DependencyGraph(int num_functions, int num_events, const Deps& deps, const allocator_type& alloc = allocator_type())
-   : n(num_functions), offsets(static_cast<size_t>(num_events) + 1, 0, alloc), tiles(alloc)
-  {
-    for_each_dependency(deps, [&](int v, int) { ++offsets[v + 1]; });
-    for(int v = 0; v < num_events; ++v) {
-      offsets[v + 1] += offsets[v];
-    }
-    tiles = battery::vector<int, allocator_type>(static_cast<size_t>(offsets[num_events]), 0, alloc);
-    battery::vector<int> next(offsets);
-    for_each_dependency(deps, [&](int v, int t) { tiles[next[v]++] = t; });
-  }
-
-  CUDA int num_functions() const { return n; }
-  CUDA int num_events() const { return static_cast<int>(offsets.size()) - 1; }
-  CUDA int num_tiles() const { return (n + tile_size - 1) / tile_size; }
-
-  /** The tiles depending on the event `v` are `tile(j)` for `j` in `[begin(v), end(v))`. */
-  CUDA int begin(int v) const { return offsets[v]; }
-  CUDA int end(int v) const { return offsets[v + 1]; }
-  CUDA int tile(int j) const { return tiles[j]; }
-};
-
 #ifdef __CUDACC__
 
 /** Same as `ActiveSetCPU`, but for block-wide fixpoint engines (`BlockAsynchronousFixpointGPU` and `FixpointEngine<battery::WarpsOfBlock>`).
@@ -378,11 +319,81 @@ public:
   }
 };
 
-/** An event-driven dynamic schedule: a tile is executed again only if an event it depends on occurred.
- * Use it with `event_driven_fixpoint`, which selects the engine from the granularity of the graph.
+#endif // __CUDACC__
+
+/** Map each event (usually a variable) to the functions depending on it, in compressed sparse row format.
+ * It is built once on the host, and is read-only afterwards. */
+template <class Allocator = battery::standard_allocator>
+class DependencyGraph {
+public:
+  using allocator_type = Allocator;
+
+private:
+  int n;
+  battery::vector<int, allocator_type> offsets;
+  battery::vector<int, allocator_type> functions;
+
+  /** Call `f(v, i)` once per function `i` and event `v` such that `i` depends on `v`. */
+  template <class Deps, class F>
+  void for_each_dependency(const Deps& deps, const F& f) const {
+    // The last function in which each event was seen (`offsets.size()` instead of `num_events()` avoids a wrong GCC warning).
+    battery::vector<int> seen(offsets.size(), -1);
+    for(int i = 0; i < n; ++i) {
+      deps(i, [&](int v) {
+        assert(v >= 0 && v < num_events());
+        if(seen[v] != i) {
+          seen[v] = i;
+          f(v, i);
+        }
+      });
+    }
+  }
+
+public:
+  /** `deps(i, visit)` must call `visit(v)` for each event `v` the function `i` depends on.
+   * It can visit the same event several times. */
+  template <class Deps>
+  DependencyGraph(int num_functions, int num_events, const Deps& deps, const allocator_type& alloc = allocator_type())
+   : n(num_functions), offsets(static_cast<size_t>(num_events) + 1, 0, alloc), functions(alloc)
+  {
+    for_each_dependency(deps, [&](int v, int) { ++offsets[v + 1]; });
+    for(int v = 0; v < num_events; ++v) {
+      offsets[v + 1] += offsets[v];
+    }
+    functions = battery::vector<int, allocator_type>(static_cast<size_t>(offsets[num_events]), 0, alloc);
+    battery::vector<int> next(offsets);
+    for_each_dependency(deps, [&](int v, int i) { functions[next[v]++] = i; });
+  }
+
+  CUDA int num_functions() const { return n; }
+  CUDA int num_events() const { return static_cast<int>(offsets.size()) - 1; }
+
+  /** The functions depending on the event `v` are `function(j)` for `j` in `[begin(v), end(v))`. */
+  CUDA int begin(int v) const { return offsets[v]; }
+  CUDA int end(int v) const { return offsets[v + 1]; }
+  CUDA int function(int j) const { return functions[j]; }
+};
+
+#ifdef __CUDACC__
+
+/** An event-driven dynamic schedule: a function is executed again only if an event it depends on occurred.
+ * Use it with block-wide fixpoint engines (`BlockAsynchronousFixpointGPU` and `FixpointEngine<battery::WarpsOfBlock>`).
+ * A function must call `touch(v)` for each event `v` it triggers, and return `true` if and only if it triggered one.
+ *
+ * Example, where `deduce(i)` returns the variable changed by the function `i`, or -1:
+ * \code
+ * BlockAsynchronousFixpointGPU{}.fixpoint(worklist, [&](int i) {
+ *   int v = deduce(i);
+ *   if(v != -1) { worklist.touch(v); }
+ *   return v != -1;
+ * });
+ * \endcode
+ *
+ * With `battery::WarpsOfBlock`, the 32 lanes of a warp execute the same function, which is usually a chunk of 32 smaller functions.
+ * The graph must then map the events to the chunks.
  *
  * The object is shared by the threads of a block, and its counters are accessed atomically, so it should be in shared memory.
- * It uses `2 * num_tiles + 2 * num_events` integers obtained from `Allocator`.
+ * It uses `2 * num_functions + 2 * num_events` integers obtained from `Allocator`.
  *
  * As in `ActiveSetGPU`, the collective methods `refine()`, `reset()` and `clear()` synchronize neither on entry nor on exit.
  * Between two fixpoints, call `reset()`, or `clear()`, `touch(v)` for each change, and `refine()`.
@@ -396,7 +407,7 @@ public:
 private:
   const graph_type& graph;
 
-  /** The schedule is `frontier[0..count)`, or all the tiles if `all` is `true`.
+  /** The schedule is `frontier[0..count)`, or all the functions if `all` is `true`.
    * It is only read during an iteration, and only written during `refine()`. */
   battery::vector<int, allocator_type> frontier;
   int count;
@@ -409,10 +420,10 @@ private:
   /** The size of the next frontier. */
   int next_count;
 
-  /** An event is in `touched`, or a tile in the next frontier, if its stamp is equal to `epoch`.
+  /** An event is in `touched`, or a function in the next frontier, if its stamp is equal to `epoch`.
    * Incrementing `epoch` empties both sets. */
   battery::vector<unsigned int, allocator_type> event_stamps;
-  battery::vector<unsigned int, allocator_type> tile_stamps;
+  battery::vector<unsigned int, allocator_type> function_stamps;
   unsigned int epoch;
 
   /** \return `true` for exactly one call on `stamp` per epoch. */
@@ -426,26 +437,24 @@ private:
     next_count = 0;
     if(++epoch == 0) { // Overflow: erase the old stamps.
       for(size_t v = 0; v < event_stamps.size(); ++v) { event_stamps[v] = 0; }
-      for(size_t t = 0; t < tile_stamps.size(); ++t) { tile_stamps[t] = 0; }
+      for(size_t i = 0; i < function_stamps.size(); ++i) { function_stamps[i] = 0; }
       epoch = 1;
     }
   }
 
 public:
-  /** Executed by a single thread. The graph is not copied. The schedule contains all the tiles. */
+  /** Executed by a single thread. The graph is not copied. The schedule contains all the functions. */
   __device__ WorklistGPU(const graph_type& graph, const allocator_type& alloc = allocator_type())
    : graph(graph)
-   , frontier(graph.num_tiles(), alloc), count(0), all(true)
+   , frontier(graph.num_functions(), alloc), count(0), all(true)
    , touched(graph.num_events(), alloc), num_touched(0), next_count(0)
-   , event_stamps(graph.num_events(), 0u, alloc), tile_stamps(graph.num_tiles(), 0u, alloc), epoch(1)
+   , event_stamps(graph.num_events(), 0u, alloc), function_stamps(graph.num_functions(), 0u, alloc), epoch(1)
   {}
 
-  CUDA int num_functions() const { return graph.num_functions(); }
+  /** The number of functions in the schedule. */
+  CUDA int size() const { return all ? graph.num_functions() : count; }
 
-  /** The number of tiles in the schedule. */
-  CUDA int size() const { return all ? graph.num_tiles() : count; }
-
-  /** The `k`-th tile of the schedule. */
+  /** The `k`-th function of the schedule. */
   CUDA int operator[](int k) const { return all ? k : frontier[k]; }
 
   /** Signal that the event `v` occurred. Several threads can call it concurrently. */
@@ -455,15 +464,15 @@ public:
     }
   }
 
-  /** Schedule the tiles depending on the events touched since the last `refine()`. */
+  /** Schedule the functions depending on the events touched since the last `refine()`. */
   __device__ void refine() {
     for(int k = threadIdx.x; k < num_touched; k += blockDim.x) {
       int v = touched[k];
       int end = graph.end(v);
       for(int j = graph.begin(v); j < end; ++j) {
-        int t = graph.tile(j);
-        if(first_visit(tile_stamps[t])) {
-          frontier[atomicAdd(&next_count, 1)] = t;
+        int i = graph.function(j);
+        if(first_visit(function_stamps[i])) {
+          frontier[atomicAdd(&next_count, 1)] = i;
         }
       }
     }
@@ -476,7 +485,7 @@ public:
     }
   }
 
-  /** Schedule all the tiles. */
+  /** Schedule all the functions. */
   __device__ void reset() {
     if(threadIdx.x == 0) {
       all = true;

@@ -378,15 +378,19 @@ void test_nested() {
   CUDAEX(cudaFree(counters));
 }
 
-/** V. event_driven_fixpoint: shortest paths from the vertex 0.
- * The function `i` relaxes the edge `i`, and depends on the distance of its source. */
+/** V. WorklistGPU: shortest paths from the vertex 0.
+ * With `ThisBlock`, the function `i` relaxes the edge `i`, and depends on the distance of its source.
+ * With `WarpsOfBlock`, the function `c` relaxes the 32 edges `32 * c, ..., 32 * c + 31`, one per lane. */
 
 struct Edge { int from, to, weight; };
 
-template <Granularity G>
-using Graph = DependencyGraph<G, bt::managed_allocator>;
+using Graph = DependencyGraph<bt::managed_allocator>;
 
 constexpr int INF = INT_MAX / 2;
+
+/** The number of edges relaxed by a function. */
+template <class Group>
+constexpr int chunk_size = std::is_same_v<Group, bt::WarpsOfBlock> ? 32 : 1;
 
 struct WorklistResult {
   int iterations, iterations_after_reset, iterations_incremental;
@@ -402,9 +406,9 @@ __device__ void copy_dist(int* to, const int* from, int num_vertices) {
 }
 
 /** `dist` has three rows of `num_vertices` distances: from scratch, after an early stop and `reset`, and incremental. */
-template <Granularity G>
-__global__ void worklist_kernel(const Graph<G>* graph, const Edge* edges, const int* initial_dist, int new_source, int* dist, WorklistResult* r) {
-  using Worklist = WorklistGPU<Graph<G>, bt::global_allocator>;
+template <class Group>
+__global__ void worklist_kernel(const Graph* graph, const Edge* edges, int n, const int* initial_dist, int new_source, int* dist, WorklistResult* r) {
+  using Worklist = WorklistGPU<Graph, bt::global_allocator>;
   static_assert(DynamicSchedule<Worklist>);
   // The counters of the worklist are in shared memory, and its arrays in global memory.
   __shared__ __align__(8) unsigned char worklist_mem[sizeof(Worklist)];
@@ -426,16 +430,27 @@ __global__ void worklist_kernel(const Graph<G>* graph, const Edge* edges, const 
     }
     return false;
   };
+  auto fixpoint = [&](const auto& f, const auto&... must_stop) {
+    return FixpointEngine<Group>{}.fixpoint(worklist, [&](int k) {
+      if constexpr(chunk_size<Group> == 1) {
+        return f(k);
+      }
+      else {
+        int i = chunk_size<Group> * k + bt::ThisWarp{}.rank();
+        return i < n && f(i); // The last chunk might be incomplete.
+      }
+    }, must_stop...);
+  };
   // 1. From scratch.
   copy_dist(d, initial_dist, num_vertices);
-  int iterations = event_driven_fixpoint(worklist, relax);
+  int iterations = fixpoint(relax);
   atomicAdd(&r->calls, calls);
   // 2. Stop after one iteration, forget the touched events, and start again.
   d = dist + num_vertices;
   copy_dist(d, initial_dist, num_vertices);
   worklist.reset(); // No barrier needed before: `copy_dist` ends with a barrier.
   __syncthreads();
-  int stop_iterations = event_driven_fixpoint(worklist, relax, []{ return true; });
+  int stop_iterations = fixpoint(relax, []{ return true; });
   worklist.clear();
   __syncthreads();
   worklist.refine();
@@ -444,7 +459,7 @@ __global__ void worklist_kernel(const Graph<G>* graph, const Edge* edges, const 
   copy_dist(d, initial_dist, num_vertices);
   worklist.reset();
   __syncthreads();
-  int iterations_after_reset = event_driven_fixpoint(worklist, relax);
+  int iterations_after_reset = fixpoint(relax);
   // 3. Add a second source to the first fixpoint, and only propagate this change.
   d = dist + 2 * num_vertices;
   copy_dist(d, dist, num_vertices);
@@ -459,7 +474,7 @@ __global__ void worklist_kernel(const Graph<G>* graph, const Edge* edges, const 
   __syncthreads();
   int incremental_size = worklist.size();
   calls = 0;
-  int iterations_incremental = event_driven_fixpoint(worklist, relax);
+  int iterations_incremental = fixpoint(relax);
   atomicAdd(&r->calls_incremental, calls);
   if(threadIdx.x == 0) {
     r->iterations = iterations;
@@ -488,7 +503,7 @@ std::vector<int> shortest_paths(const Edge* edges, int n, std::vector<int> dist)
   return dist;
 }
 
-template <Granularity G>
+template <class Group>
 void test_worklist(int n, int num_vertices) {
   Edge* edges = managed_array<Edge>(n);
   int* initial_dist = managed_array<int>(num_vertices);
@@ -508,12 +523,15 @@ void test_worklist(int n, int num_vertices) {
   expected_incremental[new_source] = 0;
   expected_incremental = shortest_paths(edges, n, expected_incremental);
 
-  auto graph = bt::make_unique<Graph<G>, bt::managed_allocator>(
-    Graph<G>(n, num_vertices, [&](int i, auto visit) { visit(edges[i].from); }));
-  worklist_kernel<G><<<1, TPB>>>(graph.get(), edges, initial_dist, new_source, dist, r);
+  constexpr int chunk = chunk_size<Group>;
+  auto graph = bt::make_unique<Graph, bt::managed_allocator>(
+    Graph((n + chunk - 1) / chunk, num_vertices, [&](int c, auto visit) {
+      for(int i = chunk * c; i < std::min(n, chunk * (c + 1)); ++i) { visit(edges[i].from); }
+    }));
+  worklist_kernel<Group><<<1, TPB>>>(graph.get(), edges, n, initial_dist, new_source, dist, r);
   CUDAEX(cudaDeviceSynchronize());
-  printf("worklist %s: %d iterations and %d calls (%d functions), incremental: %d iterations and %d calls\n",
-    G == Granularity::PER_THREAD ? "per thread" : "per warp", r->iterations, r->calls, n, r->iterations_incremental, r->calls_incremental);
+  printf("worklist %s: %d iterations and %d calls (%d edges), incremental: %d iterations and %d calls\n",
+    chunk == 1 ? "per thread" : "per warp", r->iterations, r->calls, n, r->iterations_incremental, r->calls_incremental);
   CHECK(std::equal(expected.begin(), expected.end(), dist));
   CHECK(std::equal(expected.begin(), expected.end(), dist + num_vertices));
   CHECK(std::equal(expected_incremental.begin(), expected_incremental.end(), dist + 2 * num_vertices));
@@ -521,8 +539,8 @@ void test_worklist(int n, int num_vertices) {
   CHECK(r->iterations_after_reset > 1);
   CHECK(r->stop_iterations == 1);
   CHECK(r->size_after_clear == 0);
-  CHECK(r->calls >= n);           // The first iteration executes all the functions.
-  // The incremental fixpoint starts with the tiles depending on `new_source` only.
+  CHECK(r->calls >= n);           // The first iteration relaxes all the edges.
+  // The incremental fixpoint starts with the functions depending on `new_source` only.
   CHECK(r->incremental_size == graph->end(new_source) - graph->begin(new_source));
   CUDAEX(cudaFree(r));
   CUDAEX(cudaFree(dist));
@@ -535,8 +553,8 @@ int main() {
   test_stop();
   test_active_set();
   test_nested();
-  test_worklist<Granularity::PER_THREAD>(10007, 2000); // Not a multiple of TPB.
-  test_worklist<Granularity::PER_WARP>(10007, 2000);
+  test_worklist<bt::ThisBlock>(10007, 2000); // Not a multiple of TPB.
+  test_worklist<bt::WarpsOfBlock>(10007, 2000);
   printf("%s (%d failure(s))\n", failures == 0 ? "OK" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
 }
