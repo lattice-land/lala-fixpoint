@@ -57,22 +57,19 @@ target_include_directories(lala_fixpoint INTERFACE include)
 
 if(GPU)
   set_source_files_properties(benchmarks/minimum.cpp PROPERTIES LANGUAGE CUDA)
-endif()
+  add_executable(minimum benchmarks/minimum.cpp)
+  target_include_directories(minimum PRIVATE include)
+  target_link_libraries(minimum PRIVATE cuda_battery lala_interval)
+  target_compile_options(minimum PRIVATE
+      "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:SHELL:--ptxas-options=-v>"
+      "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:--keep$<$<BOOL:${TURBO_VERBOSE}>:;--verbose>>"
+      "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>,$<CONFIG:Debug>>:-ftemplate-backtrace-limit=0>"
+      # Address Sanitizer
+      "$<$<AND:$<BOOL:${WITH_ASAN}>,$<COMPILE_LANGUAGE:CXX>>:-fsanitize=address>"
+      "$<$<AND:$<BOOL:${WITH_ASAN}>,$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:Clang>>:-fsanitize=address>"
+      "$<$<AND:$<BOOL:${WITH_ASAN}>,$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:SHELL:--compiler-options -fsanitize=address>"
+  )
 
-add_executable(minimum benchmarks/minimum.cpp)
-target_include_directories(minimum PRIVATE include)
-target_link_libraries(minimum PRIVATE cuda_battery lala_interval)
-target_compile_options(minimum PRIVATE
-    "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:SHELL:--ptxas-options=-v>"
-    "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:--keep$<$<BOOL:${TURBO_VERBOSE}>:;--verbose>>"
-    "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>,$<CONFIG:Debug>>:-ftemplate-backtrace-limit=0>"
-    # Address Sanitizer
-    "$<$<AND:$<BOOL:${WITH_ASAN}>,$<COMPILE_LANGUAGE:CXX>>:-fsanitize=address>"
-    "$<$<AND:$<BOOL:${WITH_ASAN}>,$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:Clang>>:-fsanitize=address>"
-    "$<$<AND:$<BOOL:${WITH_ASAN}>,$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:SHELL:--compiler-options -fsanitize=address>"
-)
-
-if(GPU)
   set_source_files_properties(benchmarks/event_driven.cpp PROPERTIES LANGUAGE CUDA)
   add_executable(event_driven benchmarks/event_driven.cpp)
   target_link_libraries(event_driven PRIVATE lala_fixpoint)
