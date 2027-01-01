@@ -1,4 +1,4 @@
-// Copyright 2026 Pierre Talbot
+// Copyright 2026 Pierre Talbot, Wei Huang
 
 #ifndef LALA_FIXPOINT_SCHEDULE_HPP
 #define LALA_FIXPOINT_SCHEDULE_HPP
