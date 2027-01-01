@@ -56,7 +56,7 @@ A dynamic schedule also has `s.refine()`, which the engine calls between two ite
 | `AllOf{n}` | $f_0, \ldots, f_{n-1}$ |
 | `ActiveSetCPU<Alloc>` | the active functions, sequential |
 | `ActiveSetGPU<Alloc, TPB>` | the active functions, shared by a block of `TPB` threads |
-| `WorklistGPU<Graph, Alloc>` | the functions depending on what changed, shared by a block (see below) |
+| `WorklistGPU<Graph, Alloc, Base>` | the functions of the schedule `Base` (`AllOf` by default) depending on what changed, shared by a block (see below) |
 | `static_view(s)` | `s`, but the engine never refines it |
 
 An active set starts with all the functions active.
@@ -126,11 +126,49 @@ FixpointEngine<battery::WarpsOfBlock>{}.fixpoint(worklist, [&](int chunk) {
 | ------------- | ------------- |
 | Signal that `v` changed | `worklist.touch(v)` |
 | Schedule the functions depending on the touched events | `worklist.refine()` (called by the engine) |
-| Schedule all the functions | `worklist.reset()` |
+| Schedule all the functions of `Base` | `worklist.reset()` |
 | Schedule nothing | `worklist.clear()` |
 
 Between two fixpoints, call `reset()`.
 If only a few variables changed since the last fixpoint was reached, call instead `clear()`, `touch(v)` for each of them, and `refine()`.
+
+### Retiring Functions
+
+Over a static view of an active set, the worklist does not schedule the retired functions again:
+
+```cpp
+using ActiveSet = ActiveSetGPU<battery::global_allocator, TPB>;
+using Worklist = WorklistGPU<Graph, battery::global_allocator, StaticView<ActiveSet>>;
+Worklist& worklist = battery::make_unique_block(worklist_ptr, *graph, static_view(active));
+
+BlockAsynchronousFixpointGPU{}.fixpoint(worklist, [&](int i) {
+  bool changed = f(i);  // it must call `touch` even if `i` is retired below
+  if(entailed(i)) { active.deactivate(i); }
+  return changed;
+}, must_stop);
+active.refine();  // the active set is compacted once, after the fixpoint
+__syncthreads();  // `active.size()` is now the number of functions still active
+```
+
+A function is executed again each time one of its variables changes, so testing its entailment in the fixpoint is enough to retire all the entailed functions, unless the fixpoint is stopped early.
+With `WarpsOfBlock`, the active set is over the chunks too: retire a chunk when its 32 constraints are entailed.
+
+In a search tree, the next fixpoint is prepared as follows:
+
+```cpp
+// After branching on `x`: schedule the active functions depending on `x`.
+worklist.clear();
+__syncthreads();
+if(threadIdx.x == 0) { worklist.touch(x); }
+__syncthreads();
+worklist.refine();
+__syncthreads();
+
+// After backtracking: an entailed function might not be entailed anymore.
+active.reset();
+worklist.reset();
+__syncthreads();
+```
 
 ## Groups and Synchronization
 
